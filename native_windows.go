@@ -245,3 +245,46 @@ func driveLines() []string {
 	}
 	return out
 }
+
+// nativeProcs is the probe's procs lines: each process's pid, CPU time so
+// far in clock ticks (hundredths of a second, as Linux counts), its memory
+// in pages of 4 KiB, its threads and its name. All of them from one call,
+// with no process opened: what Task Manager reads. The working set is
+// what Linux calls resident.
+func nativeProcs() []string {
+	size := uint32(512 * 1024)
+	var buf []byte
+	for range 4 {
+		buf = make([]byte, size)
+		var n uint32
+		err := windows.NtQuerySystemInformation(windows.SystemProcessInformation, unsafe.Pointer(&buf[0]), size, &n)
+		if err == nil {
+			break
+		}
+		if err != windows.STATUS_INFO_LENGTH_MISMATCH {
+			return nil
+		}
+		buf, size = nil, max(size*2, n+64*1024)
+	}
+	if buf == nil {
+		return nil
+	}
+	var lines []string
+	for off := uint32(0); off+uint32(unsafe.Sizeof(windows.SYSTEM_PROCESS_INFORMATION{})) <= uint32(len(buf)); {
+		p := (*windows.SYSTEM_PROCESS_INFORMATION)(unsafe.Pointer(&buf[off]))
+		if pid := uint64(p.UniqueProcessID); pid != 0 { // not the idle process
+			name := strings.TrimSuffix(p.ImageName.String(), ".exe")
+			if name == "" {
+				name = "System"
+			}
+			ticks := (p.UserTime + p.KernelTime) / 100000 // 100 ns to 10 ms
+			lines = append(lines, strconv.FormatUint(pid, 10)+" "+strconv.FormatInt(ticks, 10)+" "+
+				strconv.FormatUint(uint64(p.WorkingSetSize)/4096, 10)+" "+strconv.FormatUint(uint64(p.NumberOfThreads), 10)+" "+name)
+		}
+		if p.NextEntryOffset == 0 {
+			break
+		}
+		off += p.NextEntryOffset
+	}
+	return lines
+}

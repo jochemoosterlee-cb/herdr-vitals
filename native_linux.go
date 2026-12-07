@@ -102,3 +102,36 @@ func unescapeMount(s string) string {
 	}
 	return b.String()
 }
+
+// nativeProcs is the probe's procs lines, from /proc/<pid>/stat: each
+// process's pid, CPU time so far (user and system, in clock ticks), its
+// resident pages, its threads and its name.
+func nativeProcs() []string {
+	ents, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range ents {
+		pid := e.Name()
+		if pid[0] < '0' || pid[0] > '9' {
+			continue
+		}
+		data, err := os.ReadFile("/proc/" + pid + "/stat")
+		if err != nil {
+			continue // gone
+		}
+		s := string(data)
+		o, c := strings.IndexByte(s, '('), strings.LastIndexByte(s, ')')
+		if o < 0 || c < o {
+			continue
+		}
+		f := strings.Fields(s[c+1:])
+		if len(f) < 22 {
+			continue
+		}
+		ticks := atou(f[11]) + atou(f[12])
+		out = append(out, pid+" "+strconv.FormatUint(ticks, 10)+" "+f[21]+" "+f[17]+" "+s[o+1:c])
+	}
+	return out
+}
