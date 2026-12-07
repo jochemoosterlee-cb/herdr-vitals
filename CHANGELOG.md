@@ -6,6 +6,18 @@
   calls (each core, memory, the page files as swap, network, fixed drives),
   and the mod fetches the release's zip with PowerShell. Windows has no load
   average: no Load meter there.
+- **The popup's details in the app's Vitals** (More): the CPU over the last
+  minutes with each core, load and memory beside network, disk traffic and
+  GPUs, every filesystem with what's free and when it will be full, and the
+  busiest processes, laid out as the popup has them. `z` the last day, `t`
+  every process, `a` the agents' AI usage and limits, `←` `→` the next
+  machine, `r` reconnect, `esc` back. Compact stays as it was.
+- **A status bar line:** the Vitals mod as a layout block with
+  `{ "bar": true }`: this machine's CPU, memory, network and disks in one
+  line; a click opens the window.
+- **`herdr-vitals app` answers more:** `top` (the busiest processes, read only
+  when asked: natively on Linux and Windows), `day`, `gpu`, and `op: "ai"`;
+  disks say when they'll be full.
 
 ## 0.3.1 - 2026-11-04
 

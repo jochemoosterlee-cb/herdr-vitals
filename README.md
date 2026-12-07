@@ -155,13 +155,22 @@ this computer, or any machine the app is connected to.
   system and waiting on a disk.
 - **How it's doing, in a word:** OK, or WARN and HOT in yellow and red,
   with what it is (`WARN swap`, `HOT cpu`).
-- **The sampler's last minutes** of CPU, as a strip of thin columns.
-- **Meters** for memory, swap, load (a core: 1.00 is every core busy) and
-  network in and out, every one the same width, segment for segment.
-- **Its disks**, each with how full it is; on a Mac, the Data volume your
-  files are on, not the system's own.
+- **More: the popup's details,** as it draws them. The CPU over the
+  sampler's last minutes and each core now; load and memory beside network,
+  disk traffic and GPUs (nvidia-smi's, asked every 10 seconds at most), each
+  graph framed by a rule saying what reaches its top; every filesystem, with
+  what's free and when it will be full at the rate it's filling; the busiest
+  five processes. Keys, once you've clicked the window, or a click on them in
+  its footer: `z` the last day, `t` every process (`m`/`c` by memory or CPU),
+  `a` your agents' AI usage and limits, `←` `→` the next machine, `r`
+  reconnect, `esc` back, then close.
 - **Less or More:** a click in the title bar switches to a compact window
-  (the CPU, memory, and every disk added up together) and back; it's kept.
+  (the CPU as an equalizer, memory, and every disk added up together) and
+  back; it's kept.
+- **A line in a status bar:** the same mod as a layout block with props
+  `{ "bar": true }` is one line of this machine: CPU and memory as small
+  graphs, network, each disk (and when it fills), and the word when it isn't
+  OK. A click opens the window; with both shown, they share a reading.
 
 ![Compact, on the demo's atlas: a calm 30% across its 16 cores, then just memory and every disk together](docs/images/app-compact.png)
 
@@ -177,8 +186,8 @@ and it starts the sampler there, which keeps going while you use the
 window. `herdr-app do vitals.demo`, while it's open, shows made-up machines.
 
 The app's window leaves out, for now, what the TUI's popup has besides:
-when each disk will be full, the busiest processes, the last day, toasts,
-and your agents' AI usage and limits.
+toasts, and on a machine without herdr's TUI (Windows, say) each agent's
+own usage: there the AI screen has the accounts' limits.
 
 ## Works with the other herdr plugins
 

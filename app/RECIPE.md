@@ -18,7 +18,13 @@ something else. This window (⌘⌥V) keeps one eye on it for you:
 - **A word on its health:** OK, WARN or HOT, and what it is.
 - **Any machine:** this one, or any the app is connected to, from a
   dropdown beside the title.
-- **Compact or normal,** a click in the title bar.
+- **The popup's details** (More): the CPU over the last minutes and each
+  core, load and memory beside network, disk traffic and GPUs, every
+  filesystem and when it will be full, the busiest processes; `z` the last
+  day, `t` every process, `a` the agents' AI usage and limits.
+- **Compact or the details,** a click in the title bar.
+- **A status bar line:** as a layout block with props `{ "bar": true }`,
+  one line of this machine; a click opens the window.
 - **Light:** a reading every 2 seconds while it's open, nothing when it's
   closed.
 
@@ -92,7 +98,23 @@ tall and scrolling under its title bar, compact as tall as what's in it.
 
 ## Keys (`keys.json`)
 
-`cmd-alt-v` opens it; `escape` closes the machine dropdown, then the
-window. The dropdown, Less/More and ✕ are clicks. `vitals.next` and
-`vitals.prev` (with `herdr-app do`, while it's open) show the next or
-previous machine; `vitals.demo` switches to made-up machines.
+`cmd-alt-v` opens it; `escape` closes the machine dropdown, then goes back
+to the details, then closes the window. In the details, once the window's
+been clicked (the mod's own keys, not `keys.json`'s): `z` the last day, `t`
+every process (`m`/`c` by memory or CPU), `a` the agents, `←` `→` the next
+machine, `r` reconnect; the footer's keys are clicks too. With `herdr-app
+do`, while it's open: `vitals.next`, `vitals.prev`, `vitals.day`,
+`vitals.procs`, `vitals.agents`, `vitals.reconnect`, `vitals.compact`;
+`vitals.demo` switches to made-up machines.
+
+## In a status bar
+
+A block in a layout, beside the status bar's (here `workspace-status`, in a
+row of its own, 28 px high):
+
+```json
+{ "id": "vitals-bar", "type": "block", "content": { "mod": "vitals", "props": { "bar": true } }, "size": { "px": 460 } }
+```
+
+It reads this machine every 2.5 seconds while the app's window is visible,
+or takes the Vitals window's reading when that's a moment old.
