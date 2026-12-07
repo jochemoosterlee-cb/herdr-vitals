@@ -10,7 +10,7 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Popup } from "gpui-base";
-import { agents, machines, spaces, exec, theme, props, closeOverlay, nextCommand } from "herdr";
+import { agents, machines, spaces, exec, theme, props, closeOverlay, nextCommand, window } from "herdr";
 import { tones, tint, levelColor, bytes, bytesOf, icon, MONO } from "./look.js";
 
 // The herdr-vitals this mod is part of (its release; the repo's tests hold it
@@ -41,14 +41,53 @@ mkdir -p "$dest" && mv "$tmp/herdr-vitals" "$bin.new" && chmod 755 "$bin.new" &&
 printf '%s' "$bin"
 `;
 
+// The same for Windows, where there's no sh: PowerShell, and the release's
+// zip. Only single quotes in it, so it goes through as one argument.
+const PROVISION_WINDOWS = String.raw`
+$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
+$v = '__VERSION__'
+$dest = Join-Path $env:USERPROFILE ('.local\share\herdr-vitals\app\' + $v)
+$bin = Join-Path $dest 'herdr-vitals.exe'
+if (Test-Path -LiteralPath $bin) { [Console]::Out.Write($bin); exit 0 }
+$arch = $env:PROCESSOR_ARCHITECTURE; if ($env:PROCESSOR_ARCHITEW6432) { $arch = $env:PROCESSOR_ARCHITEW6432 }
+switch ($arch) { 'AMD64' { $a = 'amd64' } 'ARM64' { $a = 'arm64' } default { [Console]::Error.WriteLine('no herdr-vitals for ' + $arch); exit 1 } }
+$name = 'herdr-vitals_' + $v + '_windows_' + $a + '.zip'
+$url = 'https://github.com/mrolafsson/herdr-vitals/releases/download/v' + $v
+$tmp = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+New-Item -ItemType Directory -Path $tmp | Out-Null
+try {
+  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+  try {
+    Invoke-WebRequest -UseBasicParsing -Uri ($url + '/' + $name) -OutFile (Join-Path $tmp $name)
+    Invoke-WebRequest -UseBasicParsing -Uri ($url + '/checksums.txt') -OutFile (Join-Path $tmp 'sums')
+  } catch { [Console]::Error.WriteLine('couldn''t download herdr-vitals ' + $v); exit 1 }
+  $line = Get-Content (Join-Path $tmp 'sums') | Where-Object { $_.EndsWith(' ' + $name) } | Select-Object -First 1
+  $want = if ($line) { ($line -split ' ')[0] } else { '' }
+  $have = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $tmp $name)).Hash.ToLower()
+  if (-not $want -or $want -ne $have) { [Console]::Error.WriteLine('herdr-vitals ' + $v + ' didn''t match its checksum'); exit 1 }
+  Expand-Archive -LiteralPath (Join-Path $tmp $name) -DestinationPath (Join-Path $tmp 'x')
+  New-Item -ItemType Directory -Force -Path $dest | Out-Null
+  Move-Item -Force -LiteralPath (Join-Path $tmp 'x\herdr-vitals.exe') -Destination ($bin + '.new')
+  Move-Item -Force -LiteralPath ($bin + '.new') -Destination $bin
+  [Console]::Out.Write($bin)
+} finally { Remove-Item -Recurse -Force -LiteralPath $tmp -ErrorAction SilentlyContinue }
+`;
+
+// A machine's herdr-vitals: its path, and whether it's Windows (run as is,
+// no sh). This one is Windows if the app says so; another, if it has no sh.
 const binaries = new Map();
 function binary(machine) {
   const k = machine ?? "";
   if (!binaries.has(k)) {
-    const p = exec("sh", ["-c", PROVISION, "sh", VITALS_VERSION], { on: machine }).then((r) => {
+    const found = (r, windows) => {
       if (r.code !== 0 || !r.stdout.trim()) throw new Error(r.stderr.trim().split("\n").pop() || `herdr-vitals: exit ${r.code}`);
-      return r.stdout.trim();
-    });
+      return { path: r.stdout.trim(), windows };
+    };
+    const onWindows = () => exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", PROVISION_WINDOWS.replace("__VERSION__", VITALS_VERSION)],
+      { on: machine, timeout: 120000 }).then((r) => found(r, true));
+    const p = machine == null && window()?.platform === "windows"
+      ? onWindows()
+      : exec("sh", ["-c", PROVISION, "sh", VITALS_VERSION], { on: machine }).then((r) => found(r, false), () => onWindows());
     p.catch(() => binaries.delete(k));
     binaries.set(k, p);
   }
@@ -58,7 +97,9 @@ function binary(machine) {
 // One request to herdr-vitals on a machine (null: this one).
 async function ask(req, machine) {
   const bin = await binary(machine);
-  const r = await exec("sh", ["-c", 'exec "$0" app "$1"', bin, JSON.stringify(req)], { on: machine });
+  const r = bin.windows
+    ? await exec(bin.path, ["app", JSON.stringify(req)], { on: machine })
+    : await exec("sh", ["-c", 'exec "$0" app "$1"', bin.path, JSON.stringify(req)], { on: machine });
   let res;
   try {
     res = JSON.parse(r.stdout);
@@ -361,7 +402,7 @@ export default class Vitals extends View {
     const netMax = 125e6; // a gigabit, full
     const netPct = (b) => (b > 0 ? Math.min(100, (Math.log10(b + 1) / Math.log10(netMax)) * 100) : 0);
     const levelCol = levelColor(o, r?.level);
-    const cpuSub = r && r.os === "linux" ? `user ${Math.round(r.user)} · sys ${Math.round(r.system)}${r.iowait >= 1 ? ` · io ${Math.round(r.iowait)}` : ""}` : "";
+    const cpuSub = r && (r.os === "linux" || r.os === "windows") ? `user ${Math.round(r.user)} · sys ${Math.round(r.system)}${r.iowait >= 1 ? ` · io ${Math.round(r.iowait)}` : ""}` : "";
 
     const c = this.compact;
     const used = (r?.disks ?? []).reduce((a, d) => a + d.used, 0);
@@ -417,10 +458,11 @@ export default class Vitals extends View {
     return el
           .when(Boolean(r?.history?.length), (el) => el.child(this.strip(o, w)))
           // Memory, load, network: meters.
-          .child(this.section(o, "Memory and load", "spark"))
+          // Windows has no load average: no Load meter there.
+          .child(this.section(o, r?.os === "windows" ? "Memory" : "Memory and load", "spark"))
           .child(this.row(o, "Memory", this.meter(o, r?.mem), r ? `${Math.round(r.mem)}%` : "", mem))
           .when(Boolean(r?.swapTotal), (el) => el.child(this.row(o, "Swap", this.meter(o, r.swap), `${Math.round(r.swap)}%`, bytes(r.swapTotal))))
-          .child(this.row(o, "Load", this.meter(o, Math.min(100, (r?.loadPerCore ?? 0) * 100)), r ? `${r.load[0].toFixed(2)}` : "", r ? `${r.loadPerCore.toFixed(2)} a core` : ""))
+          .when(r?.os !== "windows", (el) => el.child(this.row(o, "Load", this.meter(o, Math.min(100, (r?.loadPerCore ?? 0) * 100)), r ? `${r.load[0].toFixed(2)}` : "", r ? `${r.loadPerCore.toFixed(2)} a core` : "")))
           .child(this.section(o, "Network", "net"))
           .child(this.row(o, "In", this.meter(o, netPct(r?.netRx), { color: o.accent }), r ? bytes(r.netRx, true) : "", ""))
           .child(this.row(o, "Out", this.meter(o, netPct(r?.netTx), { color: o.merged }), r ? bytes(r.netTx, true) : "", ""))
