@@ -12,21 +12,29 @@ jobs:
   test:
     strategy:
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        os: [macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       # Actions are pinned to commits, not tags: a moved tag can't change what runs.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
+      # Checked once is enough, and Windows checks out with CRLFs.
       - name: gofmt
+        if: runner.os != 'Windows'
         run: |
           unformatted=$(gofmt -l $(git ls-files '*.go'))
           if [ -n "$unformatted" ]; then echo "Not gofmt'd:"; echo "$unformatted"; exit 1; fi
       - run: go vet ./...
       - run: go test -race -count=1 ./...
+      # The build and install scripts are sh, for macOS and Linux.
       - name: build script
+        if: runner.os != 'Windows'
         run: sh scripts/build.sh && ./bin/herdr-vitals | head -n 1
       - name: install without Go (checksum verified)
+        if: runner.os != 'Windows'
         run: sh scripts/test-build.sh

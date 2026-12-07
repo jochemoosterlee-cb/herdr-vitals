@@ -14,8 +14,8 @@ builds:
     main: .
     env:
       - CGO_ENABLED=0
-    # The platforms the manifest lists.
-    goos: [darwin, linux]
+    # The platforms the manifest lists, and Windows for the app's Vitals.
+    goos: [darwin, linux, windows]
     goarch: [arm64, amd64]
     flags:
       - -trimpath
@@ -26,6 +26,10 @@ archives:
   - id: default
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     formats: [tar.gz]
+    # Windows unpacks a zip by itself (Expand-Archive).
+    format_overrides:
+      - goos: windows
+        formats: [zip]
     files:
       - LICENSE
       - README.md
