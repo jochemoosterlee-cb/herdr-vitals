@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -122,8 +123,10 @@ func probeCommand(ctx context.Context, t target) *exec.Cmd {
 // to out (lite: without each process or the temperatures, see script). When the probe ends (the machine went away, ssh was refused) it's
 // started again, waiting longer each time it fails in a row, up to a minute.
 func watch(ctx context.Context, i int, t target, interval time.Duration, lite bool, out chan<- frameMsg) {
-	if lite && t.local() && nativeLite() {
-		watchNative(ctx, i, interval, out) // no probe: see native_linux.go
+	// Windows has no sh for the probe: this machine is read natively there,
+	// lite or not (no processes or temperatures).
+	if (lite || runtime.GOOS == "windows") && t.local() && nativeLite() {
+		watchNative(ctx, i, interval, out) // no probe: see native_linux.go, native_windows.go
 		return
 	}
 	wait := 2 * time.Second
