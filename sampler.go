@@ -3,10 +3,8 @@ package main
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -37,7 +35,7 @@ func lockSampler() *os.File {
 	if err != nil {
 		return nil
 	}
-	if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+	if !lockFile(f) {
 		f.Close()
 		return nil
 	}
@@ -76,13 +74,8 @@ func ensureSampler(cfg config) {
 		_ = unit.Run()
 		return
 	}
-	cmd := exec.Command(self, "sampler")
-	cmd.Stdout, cmd.Stderr = log, log
-	// Its own session, so it outlives whoever started it: herdr may end a
-	// hook's process group once the hook returns.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if cmd.Start() == nil {
-		_ = cmd.Process.Release()
+	if p, err := startDetached(self, []string{"sampler"}, log); err == nil {
+		_ = p.Release()
 	}
 }
 
@@ -126,7 +119,7 @@ func runSampler(ctx context.Context) error {
 			// Rebuilt or updated: become the new program. The lock goes with
 			// this one (close-on-exec) and the new one takes it.
 			lock.Close()
-			return syscall.Exec(self, []string{self, "sampler"}, os.Environ())
+			return become(self, []string{self, "sampler"}, os.Environ())
 		}
 	}
 	return nil

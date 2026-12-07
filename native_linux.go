@@ -2,13 +2,10 @@ package main
 
 import (
 	"bufio"
-	"context"
 	"os"
-	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 )
 
 // On Linux, this machine is read straight from /proc by the sampler, with
@@ -19,22 +16,6 @@ import (
 
 // nativeLite is whether this machine can be read without the probe.
 func nativeLite() bool { return true }
-
-// watchNative is watch for this machine, lite, without the probe.
-func watchNative(ctx context.Context, i int, interval time.Duration, out chan<- frameMsg) {
-	wait := interval / 4 // the second round soon, as the probe has it
-	for {
-		if !send(ctx, out, frameMsg{host: i, status: "live", sample: parseSample(nativeSections(), time.Now())}) {
-			return
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(wait):
-		}
-		wait = interval
-	}
-}
 
 // nativeSections is a round of the lite probe, read here.
 func nativeSections() map[string][]string {
@@ -64,17 +45,6 @@ func nativeSections() map[string][]string {
 		}
 	}
 	return sec
-}
-
-// unameArch is the machine as uname -m says it.
-func unameArch() string {
-	switch runtime.GOARCH {
-	case "amd64":
-		return "x86_64"
-	case "arm64":
-		return "aarch64"
-	}
-	return runtime.GOARCH
 }
 
 // remoteFS are filesystems on other machines: asking one that's gone how

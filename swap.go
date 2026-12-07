@@ -6,7 +6,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 )
 
 // Going from this popup to another plugin's without a blink: herdr shows one
@@ -97,7 +96,7 @@ func swapInto(p popupRef) error {
 	if err := os.Chdir(root); err != nil {
 		return err
 	}
-	return syscall.Exec(path, command, swapEnv(os.Environ(), pluginID(), p, root))
+	return become(path, command, swapEnv(os.Environ(), pluginID(), p, root))
 }
 
 // finishSwap is the last thing a popup does: become the popup it was closed
