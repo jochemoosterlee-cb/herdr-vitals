@@ -27,7 +27,7 @@ import (
 const appVersion = "0.3.1"
 
 type appRequest struct {
-	Op      string `json:"op"` // now, machines, ai
+	Op      string `json:"op"` // now, machines, ai, dev, devstop
 	Demo    bool   `json:"demo,omitempty"`
 	Machine string `json:"machine,omitempty"` // the demo's: which made-up machine
 	// What a "now" adds to the reading, for the details: the busiest this
@@ -36,6 +36,10 @@ type appRequest struct {
 	Top int  `json:"top,omitempty"`
 	Day bool `json:"day,omitempty"`
 	GPU bool `json:"gpu,omitempty"`
+	// A "dev" is the dev processes; lite, for a count: no working folders
+	// read, no containers asked. A "devstop" stops the groups of these keys.
+	Lite bool     `json:"lite,omitempty"`
+	Keys []string `json:"keys,omitempty"`
 }
 
 // appDisk is a filesystem as the mod draws it.
@@ -149,6 +153,17 @@ func appAnswer(ctx context.Context, cfg config, req appRequest) (any, error) {
 			return appAIOf(demoUsage(now), now), nil
 		}
 		return appAIOf(newCollector().collect(ctx, now), now), nil
+	case "dev":
+		return devNow(ctx, req.Lite)
+	case "devstop":
+		if len(req.Keys) == 0 {
+			return nil, errors.New("nothing to stop")
+		}
+		results, err := devStop(ctx, req.Keys)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"results": results}, nil
 	}
 	return nil, fmt.Errorf("no op %q", req.Op)
 }
