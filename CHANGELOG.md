@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Windows**, for the app's Vitals: herdr-vitals reads Windows with its own
+  calls (each core, memory, the page files as swap, network, fixed drives),
+  and the mod fetches the release's zip with PowerShell. Windows has no load
+  average: no Load meter there.
+
 ## 0.3.1 - 2026-11-04
 
 - The volumes cryptexd mounts on macOS (Metal's toolchain, among others)

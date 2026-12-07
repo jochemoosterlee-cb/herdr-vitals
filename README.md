@@ -117,9 +117,12 @@ They share the sampler and its history.
 
 ### Requirements
 
-- **Linux** or **macOS**, on arm64 or x86-64.
+- **Linux** or **macOS**, on arm64 or x86-64; the app's mod on **Windows**
+  too.
 - The app's mod: the **Herdr app**, and `curl`, `tar` and `sha256sum` or
-  `shasum` on the machines it reads, which macOS and Linux have.
+  `shasum` on the machines it reads, which macOS and Linux have; on
+  Windows, PowerShell, which Windows has. Windows has no load average, so
+  there's no Load meter for a Windows machine.
 - The TUI plugin: **herdr 0.9.0** or later, and for the machines it watches
   over ssh, only `sh` and the usual tools, and **ssh access** without a
   prompt: a key loaded in your agent (`ssh-add`), or herdr's own saved

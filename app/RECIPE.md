@@ -52,7 +52,8 @@ the section `mod:vitals`, its action `vitals.close`, and `mod.open:vitals`.
 That's all. **Don't install herdr-vitals, or anything else, on any
 machine:** the mod fetches the herdr-vitals release it needs onto each
 machine it reads by itself, the first time. What it needs there: `curl`,
-`tar` and `sha256sum` or `shasum`, which macOS and Linux have.
+`tar` and `sha256sum` or `shasum`, which macOS and Linux have; on Windows,
+PowerShell (the release's zip, into `%USERPROFILE%\.local\share\herdr-vitals\app\<version>\`).
 
 To see that it works: open it (⌘⌥V). The first reading of a machine takes
 a few seconds longer while herdr-vitals is fetched; then the equalizer
