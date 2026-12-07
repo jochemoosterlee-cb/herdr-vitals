@@ -113,7 +113,7 @@ A block in a layout, beside the status bar's (here `workspace-status`, in a
 row of its own, 28 px high):
 
 ```json
-{ "id": "vitals-bar", "type": "block", "content": { "mod": "vitals", "props": { "bar": true } }, "size": { "px": 460 } }
+{ "id": "vitals-bar", "type": "block", "content": { "mod": "vitals", "props": { "bar": true } }, "size": { "px": 500 } }
 ```
 
 It reads this machine every 2.5 seconds while the app's window is visible,
