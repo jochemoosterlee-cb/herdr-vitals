@@ -21,10 +21,22 @@ something else. This window (⌘⌥V) keeps one eye on it for you:
 - **The popup's details** (More): the CPU over the last minutes and each
   core, load and memory beside network, disk traffic and GPUs, every
   filesystem and when it will be full, the busiest processes; `z` the last
-  day, `t` every process, `a` the agents' AI usage and limits.
+  day, `t` every process, `a` the agents' AI usage and limits, `d` the
+  dev processes.
+- **Dev processes** (`d`, or `vitals.dev`; Windows): what development work
+  left running, a process tree each (dev servers, test runners, shells,
+  local databases, a browser a tool started, Docker containers), with its
+  project, ports, age, memory and who started it. Orphans (whoever started
+  them is gone) first, and those running 6 hours or more marked. Stop a
+  group (`taskkill /T /F` on its top, named by pid and start time, so a
+  reused pid is never hit) or all orphans (a second click confirms).
+  Claude Code, its sessions' MCP servers, VS Code and Herdr are never
+  stopped, and hidden unless "show protected" (`p`). Read natively (no
+  WMI), every 5 seconds while shown.
 - **Compact or the details,** a click in the title bar.
 - **A status bar line:** as a layout block with props `{ "bar": true }`,
-  one line of this machine; a click opens the window.
+  one line of this machine; a click opens the window. With orphaned dev
+  processes it says how many ("2 orphaned"), and a click there opens them.
 - **Light:** a reading every 2 seconds while it's open, nothing when it's
   closed.
 

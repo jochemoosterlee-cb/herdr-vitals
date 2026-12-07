@@ -5,12 +5,15 @@
 // them: the CPU over the last minutes and each core, load and memory beside
 // network, disk traffic and GPUs, every filesystem and when it fills, and
 // the busiest processes; with z the last day, t every process, a the
-// agents' AI usage and limits. The machine the agent you're in runs on,
-// first; the others a click away in the top bar, or ← →.
+// agents' AI usage and limits, d the dev processes still running (dev
+// servers, test runners, shells left behind; orphans first, each a Stop).
+// The machine the agent you're in runs on, first; the others a click away
+// in the top bar, or ← →.
 //
 // With props `{ bar: true }` it's a line for a layout's status bar instead:
 // this machine's CPU, memory, network and disks, small, and a click opens
-// the window. The window and the bar share a reading when both are shown.
+// the window; and how many dev processes are orphaned, when any are, a
+// click on that opening the window on them. The window and the bar share a reading when both are shown.
 //
 // The readings are herdr-vitals' (`app`), the TUI plugin's own code, run on
 // the machine shown. The mod fetches the herdr-vitals release it needs onto
@@ -19,7 +22,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Popup } from "gpui-base";
 import { agents, machines, spaces, exec, theme, props, closeOverlay, nextCommand, window, run, checking } from "herdr";
-import { tones, tint, levelColor, bytes, bytesOf, icon, key, MONO } from "./look.js";
+import { tones, tint, levelColor, bytes, bytesOf, icon, key, chip, MONO } from "./look.js";
 
 // The herdr-vitals this mod is part of (its release; the repo's tests hold it
 // to herdr-plugin.toml's version).
@@ -136,6 +139,20 @@ const BAR_EVERY_MS = 2500;
 const AI_EVERY_MS = 15000;
 // The last day, while it's shown: a point a minute, so asked again now and then.
 const DAY_EVERY_MS = 60000;
+// The dev processes, while they're shown (or the bar is): no oftener than this.
+const DEV_EVERY_MS = 5000;
+// "Stop all orphaned" waits this long for its second click.
+const ARM_MS = 4000;
+
+// This machine's dev processes, as last read by a copy (the bar's count
+// takes the window's when it's fresh); how many windows are open; and the
+// screen a window opened from the bar starts on.
+const devLatest = { at: 0, r: null };
+let windowsOpen = 0;
+let openOn = null;
+
+// How long ago, in a word.
+const ago = (h) => (h < 1 ? `${Math.max(1, Math.round(h * 60))} min` : h < 48 ? `${Math.round(h)} h` : `${Math.round(h / 24)} days`);
 
 // The equalizer: as many bands as fit (a core each; more cores than bands
 // share one), each this many segments tall; where yellow and red start.
@@ -215,6 +232,7 @@ export default class Vitals extends View {
     if (this.bar) {
       // The bar: this machine, always. Nothing to read in a check.
       this.machine = null;
+      this.devOrphans = 0;
       if (checking()) return;
       this.readBar(cx);
       cx.timer.every(BAR_EVERY_MS, (cx) => this.readBar(cx));
@@ -232,6 +250,22 @@ export default class Vitals extends View {
     this.ai = null;
     this.aiErr = "";
     this.aiAt = 0;
+    // The dev processes: their last reading, protected ones shown or not,
+    // the groups opened to their processes, "stop all" armed until when,
+    // and what the last stop said.
+    this.dev = null;
+    this.devErr = "";
+    this.devAt = 0;
+    this.devProtected = localStorage.getItem("devProtected") === "1";
+    this.devOpen = new Set();
+    this.devArmed = 0;
+    this.devMsg = null;
+    // Opened from the bar's orphans: on the dev processes.
+    if (openOn) {
+      this.view = openOn;
+      this.compact = false;
+      openOn = null;
+    }
     // Keys, once the window's been clicked: z, t, a, ← →, r (esc is
     // keys.json's vitals.close: back, then close).
     this.h = cx.focus_handle();
@@ -240,6 +274,7 @@ export default class Vitals extends View {
     const space = spaces().find((s) => s.active);
     this.machine = focused ? machineOf(focused.address) : space?.machine ?? null;
     if (checking()) return;
+    windowsOpen++;
 
     cx.spawn(async (cx) => {
       if (this.demo) await this.startDemo(cx);
@@ -249,7 +284,8 @@ export default class Vitals extends View {
 
     // Key bindings and `herdr-app do`: vitals.close (back, then close),
     // vitals.demo, vitals.next / vitals.prev for the machine shown,
-    // vitals.day, vitals.procs, vitals.agents, vitals.reconnect, vitals.compact.
+    // vitals.day, vitals.procs, vitals.agents, vitals.reconnect, vitals.compact,
+    // vitals.dev (the dev processes, or back), vitals.devopen (them).
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
@@ -282,6 +318,16 @@ export default class Vitals extends View {
         break;
       case "agents":
         this.show(this.view === "ai" ? "detail" : "ai", cx);
+        break;
+      case "dev":
+        this.show(this.view === "dev" ? "detail" : "dev", cx);
+        break;
+      case "devopen":
+        this.show("dev", cx);
+        break;
+      case "protected":
+        this.devProtected = !this.devProtected;
+        localStorage.setItem("devProtected", this.devProtected ? "1" : "0");
         break;
       case "reconnect":
         // Asked again from the start: the machine's herdr-vitals found again,
@@ -327,7 +373,8 @@ export default class Vitals extends View {
   onKey(e, cx) {
     const m = e.modifiers ?? {};
     if (m.control || m.alt || m.platform || this.compact) return;
-    const c = { z: "day", t: "procs", a: "agents", r: "reconnect", left: "prev", right: "next", m: "bymem", c: "bycpu" }[e.key];
+    const c = { z: "day", t: "procs", a: "agents", d: "dev", r: "reconnect", left: "prev", right: "next", m: "bymem", c: "bycpu",
+      ...(this.view === "dev" ? { p: "protected" } : {}) }[e.key];
     if (!c) return;
     this.command(c, cx);
     cx.stop_propagation();
@@ -354,6 +401,10 @@ export default class Vitals extends View {
     if (o) closeOverlay(o);
   }
 
+  async close() {
+    if (!this.bar && !checking()) windowsOpen = Math.max(0, windowsOpen - 1);
+  }
+
   // The machines in the top bar: this one and every connected one; the
   // demo's made-up ones in the demo.
   machineList() {
@@ -367,6 +418,9 @@ export default class Vitals extends View {
     this.machine = key;
     this.reset();
     this.ai = null;
+    this.dev = null;
+    this.devErr = "";
+    this.devMsg = null;
     this.read(cx, true);
     cx.notify();
   }
@@ -392,6 +446,11 @@ export default class Vitals extends View {
 
   read(cx, now = false) {
     if (this.view === "ai" && !this.compact && (now || Date.now() - this.aiAt > AI_EVERY_MS)) this.readAI(cx);
+    // The dev processes need no reading of the machine: only theirs.
+    if (this.view === "dev" && !this.compact) {
+      if (now || (window()?.visible !== false && Date.now() - this.devAt >= DEV_EVERY_MS)) this.readDev(cx);
+      return;
+    }
     if (this.reading_) return;
     this.reading_ = true;
     const machine = this.machine;
@@ -432,9 +491,82 @@ export default class Vitals extends View {
     });
   }
 
+  // The dev processes on the machine shown (herdr-vitals reads them on
+  // Windows; elsewhere it says so).
+  readDev(cx) {
+    if (this.devReading) return;
+    this.devReading = true;
+    this.devAt = Date.now();
+    const machine = this.machine;
+    cx.spawn(async (cx) => {
+      try {
+        if (this.demo) throw new Error("No dev processes in the demo.");
+        const r = await ask({ op: "dev" }, machine);
+        if (machine === this.machine) {
+          this.dev = r;
+          this.devErr = "";
+        }
+        if (machine == null) Object.assign(devLatest, { at: Date.now(), r });
+      } catch (e) {
+        const m = String(e?.message ?? e);
+        if (machine === this.machine) this.devErr = /no op/.test(m) ? "This machine's herdr-vitals doesn't read dev processes (Windows only, for now)." : m;
+      } finally {
+        this.devReading = false;
+      }
+      cx.notify();
+    });
+  }
+
+  // Stops these groups (pid and start time each, so a reused pid is never
+  // hit; herdr-vitals reads them again first and never stops a protected one).
+  stopDev(keys, what, cx) {
+    if (!keys.length) return;
+    const machine = this.machine;
+    this.devMsg = { text: `Stopping ${what}…`, bad: false };
+    cx.spawn(async (cx) => {
+      try {
+        const { results } = await ask({ op: "devstop", keys }, machine);
+        const failed = results.filter((r) => !r.ok);
+        this.devMsg = failed.length
+          ? { text: `Not stopped: ${failed.map((r) => `${r.label || r.key} (${r.message})`).join("; ")}`, bad: true }
+          : { text: `Stopped ${what}.`, bad: false };
+      } catch (e) {
+        this.devMsg = { text: `Couldn't stop: ${e?.message ?? e}`, bad: true };
+      }
+      devLatest.at = 0;
+      cx.notify();
+      this.readDev(cx);
+    });
+  }
+
+  // The bar's count of orphaned dev processes: the window's reading when
+  // it's fresh, else a light one of its own, no oftener than DEV_EVERY_MS.
+  readBarDev(cx) {
+    if (devLatest.r && Date.now() - devLatest.at < DEV_EVERY_MS) {
+      this.devOrphans = devLatest.r.orphans ?? 0;
+      return;
+    }
+    if (this.devReading || Date.now() - (this.devAt ?? 0) < DEV_EVERY_MS) return;
+    this.devReading = true;
+    this.devAt = Date.now();
+    cx.spawn(async (cx) => {
+      try {
+        const r = await ask({ op: "dev", lite: true }, null);
+        this.devOrphans = r.orphans ?? 0;
+      } catch {
+        this.devOrphans = 0;
+      } finally {
+        this.devReading = false;
+      }
+      cx.notify();
+    });
+  }
+
   // The bar's reading: the window's, if it read this machine a moment ago.
   readBar(cx) {
-    if (this.reading_ || window()?.visible === false) return;
+    if (window()?.visible === false) return;
+    this.readBarDev(cx);
+    if (this.reading_) return;
     const l = latest.get("");
     if (l && Date.now() - l.at < BAR_EVERY_MS) {
       this.reading = l.r;
@@ -876,6 +1008,112 @@ export default class Vitals extends View {
     return out;
   }
 
+  // ── the dev processes ──────────────────────────────────────────────────
+
+  // A button: a word, red when it stops things; dimmed and dead when off.
+  button(o, id, label, click, { danger = false, off = false } = {}) {
+    const c = danger ? o.fix : o.fg;
+    return h_flex().id(id).flex_none().h(22).px(9).items_center().rounded(5).border_1()
+      .border_color(off ? o.line : danger ? tint(o.fix, 0.5) : o.line)
+      .text_size(11.5).text_color(off ? o.dim : c)
+      .when(!off, (el) => el.cursor_pointer().hover((s) => s.bg(danger ? tint(o.fix, 0.14) : o.raised))
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          click(cx);
+          cx.notify();
+        }))
+      .child(label);
+  }
+
+  // Every dev process tree still running: orphans first, each with what it
+  // is, its project, ports and age, who started it and a Stop; protected
+  // ones (Claude Code, its MCP servers, VS Code, Herdr, this) only when
+  // asked for, and never a Stop.
+  devBody(o, w) {
+    const d = this.dev;
+    const all = d?.groups ?? [];
+    const groups = all.filter((g) => this.devProtected || !g.protection);
+    const orphans = all.filter((g) => g.orphan && !g.protection);
+    const hidden = all.length - groups.length;
+    const armed = Date.now() < this.devArmed;
+    const status = d
+      ? `${all.filter((g) => !g.protection).length} running${hidden ? `, ${hidden} protected hidden` : ""} · updated ${new Date(d.at).toLocaleTimeString()}`
+      : this.devErr ? "" : "Reading…";
+    const toggle = h_flex().id("dev-protected").flex_none().h(22).gap(6).items_center().cursor_pointer()
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        this.command("protected", cx);
+        cx.notify();
+      })
+      .child(h_flex().w(13).h(13).items_center().justify_center().rounded(3).border_1().border_color(this.devProtected ? o.accent : o.line)
+        .when(this.devProtected, (el) => el.bg(o.accent).child(icon("check", o.surface, 10))))
+      .child(div().text_size(11.5).text_color(o.muted).child("show protected"));
+    const stopAll = this.button(o, "dev-stop-orphans",
+      orphans.length ? (armed ? `Click again: stop ${orphans.length}` : `Stop all orphaned (${orphans.length})`) : "Stop all orphaned",
+      (cx) => {
+        if (!armed) {
+          this.devArmed = Date.now() + ARM_MS;
+          cx.timer.after(ARM_MS, (cx) => cx.notify());
+          return;
+        }
+        this.devArmed = 0;
+        this.stopDev(orphans.map((g) => g.key), `${orphans.length} orphaned group${orphans.length === 1 ? "" : "s"}`, cx);
+      }, { danger: true, off: !orphans.length });
+    const out = [
+      h_flex().flex_none().gap(10).items_center()
+        .child(div().flex_none().text_size(15).font_semibold().text_color(o.fg).child("Dev processes"))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(o.dim).child(status))
+        .child(toggle)
+        .child(stopAll),
+    ];
+    if (this.devErr) out.push(div().text_size(12).text_color(o.fix).child(this.devErr));
+    if (this.devMsg) out.push(div().text_size(11.5).text_color(this.devMsg.bad ? o.fix : o.review).child(this.devMsg.text));
+    if (!d) return out;
+    if (!groups.length) {
+      out.push(div().flex_none().mt(6).p(24).rounded(8).border_1().border_color(o.line).flex().justify_center()
+        .text_size(12).text_color(o.dim).child("Nothing left running. All clear."));
+      return out;
+    }
+    for (const g of groups) out.push(this.devGroup(o, g, w, d.oldHours ?? 6));
+    return out;
+  }
+
+  devGroup(o, g, w, oldHours) {
+    const opened = this.devOpen.has(g.key);
+    const chips = [];
+    if (g.project) chips.push(chip(o, `dev-proj-${g.key}`, [g.project]));
+    for (const p of g.ports) chips.push(chip(o, `dev-port-${g.key}-${p}`, [`:${p}`], { color: o.accent, mono: true }));
+    if (g.orphan) chips.push(chip(o, `dev-orphan-${g.key}`, ["orphaned"], { color: o.work }));
+    else if (g.ageHours >= oldHours) chips.push(chip(o, `dev-old-${g.key}`, [`running ${ago(g.ageHours)}`], { color: o.work }));
+    if (g.protection) chips.push(chip(o, `dev-prot-${g.key}`, [`protected: ${g.protection}`]));
+    const meta = [g.orphan ? "its starter has stopped" : `started by ${g.startedBy}`, `${ago(g.ageHours)} ago`];
+    if (g.memMb != null) meta.push(`${g.memMb} MB`);
+    if (g.pid) meta.push(`pid ${g.pid}`);
+    return v_flex().id(`dev-${g.key}`).flex_none().w(w).gap(3).px(12).py(8).rounded(7).border_1().border_color(o.line)
+      .bg(g.orphan && !g.protection ? tint(o.work, 0.06) : tint(o.sunk, 0.35))
+      .when(g.orphan && !g.protection, (el) => el.border_l_2().border_color(o.work))
+      .when(Boolean(g.protection), (el) => el.opacity(0.75))
+      .child(h_flex().flex_none().gap(8).items_center()
+        .child(div().flex_none().text_size(13).font_semibold().text_color(o.fg).child(g.label))
+        .child(h_flex().flex_1().min_w(0).gap(5).items_center().overflow_hidden().children(chips))
+        .child(this.button(o, `dev-stop-${g.key}`, "Stop", (cx) => this.stopDev([g.key], g.label, cx), { danger: true, off: Boolean(g.protection) })))
+      .child(div().flex_none().truncate().font_family(MONO).text_size(11).text_color(o.muted).child(g.command || ""))
+      .child(h_flex().flex_none().gap(8).items_center()
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(o.dim).child(meta.join(" · ")))
+        .child(h_flex().id(`dev-more-${g.key}`).flex_none().gap(4).items_center().cursor_pointer()
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => {
+            if (opened) this.devOpen.delete(g.key);
+            else this.devOpen.add(g.key);
+            cx.notify();
+          })
+          .child(div().text_size(11).text_color(o.dim).child(`${g.count} process${g.count === 1 ? "" : "es"}`))
+          .child(icon(opened ? "collapse" : "expand", o.dim, 10))))
+      .when(opened, (el) => el.children(g.members.map((m) => div().flex_none().truncate().font_family(MONO).text_size(10.5).text_color(o.dim)
+        .child(`${m.pid || m.id} ${m.name}${m.ports?.length ? ` :${m.ports.join(",")}` : ""}  ${m.cmd}`))));
+  }
+
   // The keys, as the popup's footer has them: each a click too.
   footer(o) {
     const k = (keys, label, cmd) => key(o, keys, label, (cx) => {
@@ -889,6 +1127,7 @@ export default class Vitals extends View {
       .child(k(["←", "→"], "machines", "next"))
       .child(k(["t"], this.view === "procs" ? "details" : "processes", "procs"))
       .child(k(["a"], this.view === "ai" ? "details" : "agents", "agents"))
+      .child(k(["d"], this.view === "dev" ? "details" : "dev processes", "dev"))
       .child(k(["r"], "reconnect", "reconnect"));
   }
 
@@ -972,6 +1211,20 @@ export default class Vitals extends View {
       .text_size(11.8).text_color(t.muted).cursor_pointer()
       .on_click(() => run("mod.open", { name: "vitals" }))
       .child(icon("pulse", r ? lc : o.dim, 12))
+      // Orphaned dev processes, only when there are: a click opens them.
+      .when(this.devOrphans > 0, (el) => el.child(h_flex().id("vitals-bar-dev").flex_none().h(18).px(6).gap(4).items_center().rounded(4)
+        .bg(tint(o.work, 0.15)).cursor_pointer().hover((s) => s.bg(tint(o.work, 0.28)))
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          if (windowsOpen > 0) run("vitals.devopen");
+          else {
+            openOn = "dev";
+            run("mod.open", { name: "vitals" });
+          }
+        })
+        .child(div().w(6).h(6).rounded_full().bg(o.work))
+        .child(div().text_size(10.5).font_semibold().text_color(o.work).child(`${this.devOrphans} orphaned`))))
       .when(!r, (el) => el.child(div().text_color(this.err ? o.fix : o.dim).truncate().child(this.err ? "Vitals: not answering" : "Vitals…")))
       .when(Boolean(r), (el) => el
         .child(group(label("CPU"), this.spark(o, hist.map((p) => p.c), 100, H.cpu, pctLevel),
@@ -996,6 +1249,7 @@ export default class Vitals extends View {
     const body = c ? this.compactBody(o, r)
       : this.view === "procs" ? this.procsBody(o, H, r, w)
       : this.view === "ai" ? this.aiBody(o, H, w)
+      : this.view === "dev" ? this.devBody(o, w)
       : this.detailBody(o, H, r, w);
     return v_flex()
       .id("vitals")
