@@ -77,3 +77,9 @@ func become(path string, argv, env []string) error {
 	os.Exit(cmd.ProcessState.ExitCode())
 	return nil
 }
+
+// hideConsole keeps a console program this starts from opening a window
+// of its own, where this one has no console to lend it.
+func hideConsole(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW, HideWindow: true}
+}

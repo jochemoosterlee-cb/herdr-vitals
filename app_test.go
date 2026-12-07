@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"os"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -75,13 +76,66 @@ func TestAppDescribeWarmsUp(t *testing.T) {
 	st := &demoState{cores: make([]cpuTimes, d.cores), procs: make([]float64, len(d.procs))}
 	a := d.round(st, newRand(), nowFixed(), 1e9)
 	b := d.round(st, newRand(), nowFixed().Add(1e9), 1e9)
-	if r := describe(a, nil, nil, nil); !r.Warming || len(r.PerCore) != 0 {
+	if r := describe(a, nil, nil, nil, 0); !r.Warming || len(r.PerCore) != 0 {
 		t.Fatal("a first reading should be warming up")
 	}
-	if r := describe(b, a, nil, nil); r.Warming || len(r.PerCore) != d.cores || r.CPU <= 0 {
+	if r := describe(b, a, nil, nil, 0); r.Warming || len(r.PerCore) != d.cores || r.CPU <= 0 {
 		t.Fatalf("second: warming %v cores %d cpu %v", r.Warming, len(r.PerCore), r.CPU)
 	}
 }
 
 func newRand() *rand.Rand { return rand.New(rand.NewSource(1)) }
 func nowFixed() time.Time { return time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC) }
+
+// For the details: the busiest processes, the last day and when a disk
+// fills, as the popup has them; none of it unless asked.
+func TestAppDetails(t *testing.T) {
+	t.Setenv("HERDR_PLUGIN_STATE_DIR", t.TempDir())
+	r := appRun(t, `{"op":"now","demo":true,"machine":"gpu-box","top":5,"day":true}`)
+	top := r["top"].([]any)
+	if len(top) == 0 || len(top) > 5 || top[0].(map[string]any)["name"] == "" {
+		t.Fatalf("top %v", top)
+	}
+	if len(r["day"].([]any)) < 600 {
+		t.Fatalf("day %d", len(r["day"].([]any)))
+	}
+	full := ""
+	for _, d := range r["disks"].([]any) {
+		if f, ok := d.(map[string]any)["full"].(string); ok {
+			full = f
+		}
+	}
+	if full == "" {
+		t.Fatalf("no disk filling on gpu-box: %v", r["disks"])
+	}
+	plain := appRun(t, `{"op":"now","demo":true,"machine":"gpu-box"}`)
+	if len(plain["top"].([]any)) != 0 || plain["day"] != nil {
+		t.Fatalf("not asked for: top %v, day %v", plain["top"], plain["day"] != nil)
+	}
+	ai := appRun(t, `{"op":"ai","demo":true}`)
+	accts := ai["accounts"].([]any)
+	if len(accts) != 3 || len(accts[0].(map[string]any)["limits"].([]any)) == 0 || len(accts[0].(map[string]any)["usage"].([]any)) != 288 {
+		t.Fatalf("accounts %v", accts)
+	}
+}
+
+// This machine's processes, read natively, come out with a rate from the
+// second reading.
+func TestNativeProcs(t *testing.T) {
+	if !nativeLite() {
+		t.Skip("read with the probe here")
+	}
+	a := parseSample(map[string][]string{"os": {runtime.GOOS}, "procs": nativeProcs()}, time.Now())
+	if len(a.Procs) < 5 {
+		t.Fatalf("%d processes", len(a.Procs))
+	}
+	self := false
+	for _, p := range a.Procs {
+		if p.PID == os.Getpid() {
+			self = p.RSS > 0 && p.Threads > 0 && p.Name != ""
+		}
+	}
+	if !self {
+		t.Fatal("this test isn't among them, with its memory, threads and name")
+	}
+}

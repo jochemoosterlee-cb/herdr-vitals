@@ -31,3 +31,6 @@ func startDetached(path string, args []string, out *os.File) (*os.Process, error
 func become(path string, argv, env []string) error {
 	return syscall.Exec(path, argv, env)
 }
+
+// hideConsole: only Windows opens a console window for a program.
+func hideConsole(cmd *exec.Cmd) {}

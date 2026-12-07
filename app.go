@@ -27,18 +27,37 @@ import (
 const appVersion = "0.3.1"
 
 type appRequest struct {
-	Op      string `json:"op"` // now, machines
+	Op      string `json:"op"` // now, machines, ai
 	Demo    bool   `json:"demo,omitempty"`
 	Machine string `json:"machine,omitempty"` // the demo's: which made-up machine
+	// What a "now" adds to the reading, for the details: the busiest this
+	// many processes (none are read without it), the sampler's last day,
+	// and the GPUs (nvidia-smi, which takes a while: kept a few seconds).
+	Top int  `json:"top,omitempty"`
+	Day bool `json:"day,omitempty"`
+	GPU bool `json:"gpu,omitempty"`
 }
 
 // appDisk is a filesystem as the mod draws it.
 type appDisk struct {
-	Mount string  `json:"mount"`
-	Size  uint64  `json:"size"`
-	Used  uint64  `json:"used"`
-	Pct   float64 `json:"pct"`
-	Level string  `json:"level"` // ok, warn, hot
+	Mount     string  `json:"mount"`
+	Size      uint64  `json:"size"`
+	Used      uint64  `json:"used"`
+	Free      uint64  `json:"free"`
+	Pct       float64 `json:"pct"`
+	Level     string  `json:"level"`               // ok, warn, hot
+	Full      string  `json:"full,omitempty"`      // when it will be, at the rate it's filling: "~2d"
+	FullLevel string  `json:"fullLevel,omitempty"` // and how soon that is
+}
+
+// appProc is a process as the mod lists it.
+type appProc struct {
+	PID     int     `json:"pid"`
+	Name    string  `json:"name"`
+	CPU     float64 `json:"cpu"` // % of a core
+	RSS     uint64  `json:"rss"`
+	Threads int     `json:"threads"`
+	Level   string  `json:"level"`
 }
 
 // appReading is a machine now.
@@ -63,16 +82,22 @@ type appReading struct {
 	MemUsed   uint64     `json:"memUsed"`
 	Swap      float64    `json:"swap"`
 	SwapTotal uint64     `json:"swapTotal"`
+	SwapUsed  uint64     `json:"swapUsed"`
 	NetRx     float64    `json:"netRx"` // bytes a second
 	NetTx     float64    `json:"netTx"`
+	HasDiskIO bool       `json:"hasDiskIO"`
 	DiskRead  float64    `json:"diskRead"`
 	DiskWrite float64    `json:"diskWrite"`
 	TempC     float64    `json:"tempC"`
 	GPUs      []gpu      `json:"gpus"`
 	Disks     []appDisk  `json:"disks"`
-	History   []point    `json:"history"` // the sampler's last minutes, oldest first
-	Level     string     `json:"level"`   // ok, warn, hot: the worst of it
-	Why       string     `json:"why"`     // what that is: "cpu", "/data full 2d"
+	History   []point    `json:"history"`       // the sampler's last minutes, oldest first
+	Day       []point    `json:"day,omitempty"` // its last day, a point a minute (asked for)
+	Top       []appProc  `json:"top"`           // the busiest processes (asked for), busiest first
+	Processes int        `json:"processes"`
+	Threads   int        `json:"threads"`
+	Level     string     `json:"level"` // ok, warn, hot: the worst of it
+	Why       string     `json:"why"`   // what that is: "cpu", "/data full 2d"
 }
 
 func levelWord(l level) string {
@@ -112,13 +137,18 @@ func appAnswer(ctx context.Context, cfg config, req appRequest) (any, error) {
 		return map[string]any{"machines": names, "version": appVersion}, nil
 	case "now":
 		if req.Demo {
-			return demoReading(req.Machine, now)
+			return demoReading(req, now)
 		}
 		if os.MkdirAll(stateDir(), 0o700) == nil {
 			_ = os.WriteFile(appAlivePath(), nil, 0o600)
 		}
 		ensureSampler(cfg)
-		return readingNow(ctx, cfg, now)
+		return readingNow(ctx, cfg, req, now)
+	case "ai":
+		if req.Demo {
+			return appAIOf(demoUsage(now), now), nil
+		}
+		return appAIOf(newCollector().collect(ctx, now), now), nil
 	}
 	return nil, fmt.Errorf("no op %q", req.Op)
 }
@@ -140,15 +170,23 @@ func appReadLately(now time.Time) bool {
 // told against.
 func prevPath() string { return filepath.Join(stateDir(), "app-prev.json") }
 
-// readingNow reads this machine once: straight from /proc on Linux, with
-// one round of the probe on macOS.
-func readingNow(ctx context.Context, cfg config, now time.Time) (*appReading, error) {
+// readingNow reads this machine once: straight from /proc on Linux (or the
+// system's calls on Windows), with one round of the probe on macOS. Its
+// processes only when they're asked for: on a Mac that's a fuller round.
+func readingNow(ctx context.Context, cfg config, req appRequest, now time.Time) (*appReading, error) {
 	var s *sample
 	if nativeLite() {
-		s = parseSample(nativeSections(), now)
+		sec := nativeSections()
+		if req.Top > 0 {
+			sec["procs"] = nativeProcs()
+		}
+		if req.GPU {
+			sec["gpu"] = gpuLines(ctx, now)
+		}
+		s = parseSample(sec, now)
 	} else {
 		var err error
-		if s, err = probeOnce(ctx); err != nil {
+		if s, err = probeOnce(ctx, req.Top == 0); err != nil {
 			return nil, err
 		}
 	}
@@ -163,12 +201,42 @@ func readingNow(ctx context.Context, cfg config, now time.Time) (*appReading, er
 		_ = os.WriteFile(prevPath()+".tmp", data, 0o600)
 		_ = os.Rename(prevPath()+".tmp", prevPath())
 	}
-	ps := freshRecent(target{Name: "this", Origin: "this"}, cfg.interval(), now)
-	return describe(s, prev, ps, nil), nil
+	this := target{Name: "this", Origin: "this"}
+	ps := freshRecent(this, cfg.interval(), now)
+	r := describe(s, prev, ps, openDiskLog(this).fills(now), req.Top)
+	if req.Day {
+		r.Day = readPoints(this, "day")
+	}
+	return r, nil
 }
 
-// describe is a reading, from it and the one before.
-func describe(s, prev *sample, ps []point, fills map[string]time.Duration) *appReading {
+// gpuLines is nvidia-smi's line a GPU, where there's nvidia-smi: kept a
+// few seconds, as asking it takes a while (and wakes a laptop's GPU).
+func gpuLines(ctx context.Context, now time.Time) []string {
+	path := filepath.Join(stateDir(), "app-gpu.txt")
+	if fi, err := os.Stat(path); err == nil && now.Sub(fi.ModTime()) < gpuKept {
+		data, _ := os.ReadFile(path)
+		return strings.Fields(strings.ReplaceAll(string(data), " ", ""))
+	}
+	smi, err := exec.LookPath("nvidia-smi")
+	if err != nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, smi, "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits")
+	hideConsole(cmd)
+	out, _ := cmd.Output()
+	_ = os.WriteFile(path, out, 0o600)
+	return strings.Fields(strings.ReplaceAll(string(out), " ", ""))
+}
+
+// gpuKept is how long a GPU reading is used again.
+const gpuKept = 10 * time.Second
+
+// describe is a reading, from it and the one before, with the busiest top
+// processes.
+func describe(s, prev *sample, ps []point, fills map[string]time.Duration, top int) *appReading {
 	v := derive(prev, s)
 	var h history
 	h.seed(ps)
@@ -179,9 +247,11 @@ func describe(s, prev *sample, ps []point, fills map[string]time.Duration) *appR
 		Cores: s.Cores, Uptime: uptimeText(s.Uptime), Warming: prev == nil && s.OS != "darwin",
 		CPU: round1(v.CPU), User: round1(v.User), System: round1(v.System), IOWait: round1(v.IOWait), PerCore: []float64{},
 		Load: s.Load, LoadCore: math.Round(v.LoadPerCore*100) / 100,
-		Mem: round1(v.Mem), MemTotal: s.MemTotal, MemUsed: s.MemTotal - min(s.MemAvail, s.MemTotal), Swap: round1(v.Swap), SwapTotal: s.SwapTotal,
-		NetRx: v.NetRx, NetTx: v.NetTx, DiskRead: v.DiskRead, DiskWrite: v.DiskWrite, TempC: s.TempC, GPUs: s.GPUs,
-		Disks: []appDisk{}, History: ps, Level: levelWord(lv), Why: why,
+		Mem: round1(v.Mem), MemTotal: s.MemTotal, MemUsed: s.MemTotal - min(s.MemAvail, s.MemTotal), Swap: round1(v.Swap),
+		SwapTotal: s.SwapTotal, SwapUsed: s.SwapUsed,
+		NetRx: v.NetRx, NetTx: v.NetTx, HasDiskIO: s.HasDiskIO, DiskRead: v.DiskRead, DiskWrite: v.DiskWrite, TempC: s.TempC, GPUs: s.GPUs,
+		Disks: []appDisk{}, History: ps, Top: []appProc{}, Processes: s.Processes, Threads: s.Threads,
+		Level: levelWord(lv), Why: why,
 	}
 	if r.GPUs == nil {
 		r.GPUs = []gpu{}
@@ -195,13 +265,23 @@ func describe(s, prev *sample, ps []point, fills map[string]time.Duration) *appR
 	for _, c := range v.Cores {
 		r.PerCore = append(r.PerCore, round1(c))
 	}
+	for i, p := range v.Top {
+		if i >= top {
+			break
+		}
+		r.Top = append(r.Top, appProc{PID: p.PID, Name: clean(p.Name, false), CPU: round1(p.CPU), RSS: p.RSS, Threads: p.Threads,
+			Level: levelWord(procLevel(p.CPU, s.Cores))})
+	}
 	for _, d := range s.Disks {
 		// macOS's sealed system volume shares its space with the Data volume,
 		// where your files are: that one is the one to watch.
 		if s.OS == "darwin" && d.Mount == "/" && hasMount(s, "/System/Volumes/Data") {
 			continue
 		}
-		ad := appDisk{Mount: clean(d.Mount, false), Size: d.Size, Used: d.Used, Pct: round1(diskPct(d)), Level: levelWord(pctLevel(diskPct(d)))}
+		ad := appDisk{Mount: clean(d.Mount, false), Size: d.Size, Used: d.Used, Free: d.Avail, Pct: round1(diskPct(d)), Level: levelWord(pctLevel(diskPct(d)))}
+		if left, ok := fills[d.Mount]; ok {
+			ad.Full, ad.FullLevel = fillText(left), levelWord(fillLevel(left))
+		}
 		r.Disks = append(r.Disks, ad)
 	}
 	return r
@@ -217,11 +297,11 @@ func hasMount(s *sample, mount string) bool {
 }
 
 // probeOnce is one round of the probe here: macOS, with no /proc.
-func probeOnce(ctx context.Context) (*sample, error) {
+func probeOnce(ctx context.Context, lite bool) (*sample, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sh", "-s")
-	cmd.Stdin = strings.NewReader(script(2*time.Second, true))
+	cmd.Stdin = strings.NewReader(script(2*time.Second, lite))
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -246,10 +326,10 @@ func probeOnce(ctx context.Context) (*sample, error) {
 // demoReading is a made-up machine now: the demo's own, run from two
 // minutes ago to now a second at a time, so its waves carry on from one
 // reading to the next.
-func demoReading(name string, now time.Time) (any, error) {
+func demoReading(req appRequest, now time.Time) (any, error) {
 	i := 0
 	for k, d := range demoMachines {
-		if d.Name == name {
+		if d.Name == req.Machine {
 			i = k
 		}
 	}
@@ -268,5 +348,95 @@ func demoReading(name string, now time.Time) (any, error) {
 			ps = append(ps, pointOf(cur.At, derive(prev, cur)))
 		}
 	}
-	return describe(cur, prev, ps[:len(ps)-1], nil), nil
+	r := describe(cur, prev, ps[:len(ps)-1], demoFills[i], req.Top)
+	if req.Day {
+		r.Day = demoDay(i, now)
+	}
+	return r, nil
+}
+
+// appAI is the agents' AI usage and limits, as the mod draws them.
+type appAI struct {
+	Accounts []appAccount `json:"accounts"`
+	Agents   []appAgent   `json:"agents"`
+}
+
+type appLimit struct {
+	Label   string  `json:"label"`
+	Percent float64 `json:"percent"`
+	Level   string  `json:"level"`
+	Resets  string  `json:"resets"` // "in 2h 10m"
+	Active  bool    `json:"active,omitempty"`
+	Model   bool    `json:"model,omitempty"`
+}
+
+type appAccount struct {
+	Key     string     `json:"key"`
+	Kind    string     `json:"kind"`
+	Name    string     `json:"name"`
+	Plan    string     `json:"plan,omitempty"`
+	Level   string     `json:"level"`
+	Limits  []appLimit `json:"limits"`
+	Credits string     `json:"credits,omitempty"`
+	Ago     string     `json:"ago"` // as of
+	Err     string     `json:"err,omitempty"`
+	Rate    float64    `json:"rate"` // its agents' tokens a minute now
+	// Its agents' tokens a minute over the last day, a value each five
+	// minutes, oldest first; and how full each limit was, over the day.
+	Usage   []float64       `json:"usage"`
+	History []appLimitPoint `json:"history"`
+}
+
+type appLimitPoint struct {
+	T int64              `json:"t"`
+	P map[string]float64 `json:"p"`
+}
+
+type appAgent struct {
+	Title   string  `json:"title"`
+	Agent   string  `json:"agent"`
+	Status  string  `json:"status"`
+	Space   string  `json:"space"`
+	Model   string  `json:"model"`
+	Work    int64   `json:"work"`
+	Cached  int64   `json:"cached"`
+	Rate    float64 `json:"rate"`
+	Account string  `json:"account"`
+}
+
+// appAIOf is the agents' usage and limits now, for the mod.
+func appAIOf(u aiUsage, now time.Time) appAI {
+	out := appAI{Accounts: []appAccount{}, Agents: []appAgent{}}
+	for _, a := range u.Accounts {
+		var rows []agentRow
+		rate := 0.0
+		for _, r := range u.Agents {
+			if r.Account == a.Key {
+				rows = append(rows, r)
+				rate += r.Rate
+			}
+		}
+		aa := appAccount{Key: a.Key, Kind: a.Kind, Name: clean(a.Name, false), Plan: clean(a.Plan, false), Level: levelWord(a.level()),
+			Limits: []appLimit{}, Credits: clean(a.Credits, false), Err: clean(a.Err, false), Rate: math.Round(rate),
+			Usage: usageColumns(sumMinutes(rows), 24*12, 24*time.Hour), History: []appLimitPoint{}}
+		if !a.At.IsZero() {
+			aa.Ago = agoText(a.At, now)
+		}
+		for _, l := range shownLimits(a.Limits) {
+			aa.Limits = append(aa.Limits, appLimit{Label: l.Label, Percent: round1(l.Percent), Level: levelWord(limitLevel(l)),
+				Resets: resetText(l.ResetsAt, now), Active: l.Active, Model: l.Model})
+		}
+		for i, v := range aa.Usage {
+			aa.Usage[i] = math.Round(v)
+		}
+		for _, p := range u.History[a.Key] {
+			aa.History = append(aa.History, appLimitPoint{T: p.T, P: p.P})
+		}
+		out.Accounts = append(out.Accounts, aa)
+	}
+	for _, r := range u.Agents {
+		out.Agents = append(out.Agents, appAgent{Title: clean(r.Info.title(), false), Agent: r.Info.Agent, Status: r.Info.Status,
+			Space: clean(r.Space, false), Model: modelText(r.Model), Work: r.Work, Cached: r.Cached, Rate: math.Round(r.Rate), Account: r.Account})
+	}
+	return out
 }
