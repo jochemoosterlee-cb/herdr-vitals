@@ -1,8 +1,16 @@
-// How a machine is doing, live, in a window that stays beside your work: its
-// CPU as a graphic equalizer (a band a core, lit segment by segment, green,
-// then yellow, then red, with a peak that holds and falls), memory, load and
-// network as meters, and its disks. The machine the agent you're in runs on,
-// first; the others a click away in the top bar.
+// How a machine is doing, live, in a window that stays beside your work.
+// Compact: its CPU as a graphic equalizer (a band a core, lit segment by
+// segment, green, then yellow, then red, with a peak that holds and falls),
+// its memory and its disks. More: the TUI popup's details, as it draws
+// them: the CPU over the last minutes and each core, load and memory beside
+// network, disk traffic and GPUs, every filesystem and when it fills, and
+// the busiest processes; with z the last day, t every process, a the
+// agents' AI usage and limits. The machine the agent you're in runs on,
+// first; the others a click away in the top bar, or ← →.
+//
+// With props `{ bar: true }` it's a line for a layout's status bar instead:
+// this machine's CPU, memory, network and disks, small, and a click opens
+// the window. The window and the bar share a reading when both are shown.
 //
 // The readings are herdr-vitals' (`app`), the TUI plugin's own code, run on
 // the machine shown. The mod fetches the herdr-vitals release it needs onto
@@ -10,8 +18,8 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Popup } from "gpui-base";
-import { agents, machines, spaces, exec, theme, props, closeOverlay, nextCommand, window } from "herdr";
-import { tones, tint, levelColor, bytes, bytesOf, icon, MONO } from "./look.js";
+import { agents, machines, spaces, exec, theme, props, closeOverlay, nextCommand, window, run, checking } from "herdr";
+import { tones, tint, levelColor, bytes, bytesOf, icon, key, MONO } from "./look.js";
 
 // The herdr-vitals this mod is part of (its release; the repo's tests hold it
 // to herdr-plugin.toml's version).
@@ -110,8 +118,24 @@ async function ask(req, machine) {
   return res;
 }
 
-// How often a machine is read while it's shown.
+// The last reading of each machine, shared by every copy of this mod (the
+// window and the status bar's), so a copy that wants one a moment old takes
+// the other's rather than asking again.
+const latest = new Map();
+async function readNow(req, machine) {
+  const r = await ask(req, machine);
+  if (!req.demo) latest.set(machine ?? "", { at: Date.now(), r });
+  return r;
+}
+
+// How often a machine is read while it's shown; the bar, a little less.
 const EVERY_MS = 2000;
+const BAR_EVERY_MS = 2500;
+// The agents' AI usage and limits, while they're shown (their limits are
+// asked of Anthropic every few minutes at most, by herdr-vitals).
+const AI_EVERY_MS = 15000;
+// The last day, while it's shown: a point a minute, so asked again now and then.
+const DAY_EVERY_MS = 60000;
 
 // The equalizer: as many bands as fit (a core each; more cores than bands
 // share one), each this many segments tall; where yellow and red start.
@@ -123,34 +147,99 @@ const WARN_AT = 10;
 const HOT_AT = 14;
 // A peak holds this many readings, then falls a segment a reading.
 const PEAK_HOLD = 2;
-// The window: as wide either way; normal this tall (and scrolls), compact as
-// tall as what's in it.
-const WINDOW_W = 480;
-const NORMAL_H = 720;
+// The window: compact this wide, as tall as what's in it; the details wider,
+// as the popup's two columns, and this tall (and they scroll).
+const COMPACT_W = 480;
+const DETAIL_W = 820;
+const DETAIL_H = 740;
 // The meters: as many segments, each this wide.
 const METER_SEGMENTS = 22;
 const METER_SEG_W = 7;
+// The graphs: a column a reading, this wide, side by side as an area.
+const COL_W = 4;
+const COL_GAP = 0;
+// The processes listed, at most: the details' busiest, and the whole list's.
+const BUSIEST = 5;
+const PROC_ROWS = 80;
 
-// A disk by its last part: "/", "Data", "OrbStack".
+// A disk by its last part: "/", "Data", "OrbStack", "C:".
 const diskName = (mount) => (mount === "/" ? "/" : mount.split("/").filter(Boolean).pop() ?? mount);
 
 const machineOf = (address) => (address?.includes("/") ? address.split("/")[0] : null);
 
+// Each graph's colour, as the popup's: CPU blue, load teal, memory mauve,
+// disks green, network peach (the terminal's yellow; warnings take the
+// theme's own "working"), GPUs green, AI usage mauve.
+function hues(t) {
+  return { cpu: t.ansi4, load: t.ansi6, mem: t.ansi5, disk: t.ansi2, net: t.ansi3, gpu: t.ansi2, usage: t.ansi5 };
+}
+const pctLevel = (v) => (v >= 90 ? "hot" : v >= 80 ? "warn" : "ok");
+const loadLevel = (v) => (v >= 1.5 ? "hot" : v >= 1 ? "warn" : "ok");
+const calm = () => "ok";
+// A reading's colour: its hue while calm, yellow or red when it wants a look.
+const levelHue = (o, hue, l) => (l === "hot" ? o.fix : l === "warn" ? o.work : hue);
+const pct = (v) => `${Math.round(v ?? 0)}%`;
+const perSec = (b) => bytes(b, true);
+
+// The last day over n columns, oldest on the left: each the most its
+// minutes reached (pick), or -1 where the sampler wasn't running.
+function dayColumns(ps, n, pick) {
+  const cols = new Array(n).fill(-1);
+  const now = Date.now() / 1000;
+  const from = now - 24 * 3600;
+  const span = (24 * 3600) / n;
+  for (const p of ps ?? []) {
+    if (p.t < from) continue;
+    const c = Math.min(n - 1, Math.floor((p.t - from) / span));
+    cols[c] = Math.max(cols[c], pick(p));
+  }
+  return cols;
+}
+
+// Values spread over n columns, each the value its part of them falls in.
+const spread = (vs, n) => (vs.length ? Array.from({ length: n }, (_, i) => vs[Math.floor((i * vs.length) / n)]) : []);
+
+const colsFor = (w) => Math.max(1, Math.floor((w + COL_GAP) / (COL_W + COL_GAP)));
+
 export default class Vitals extends View {
   init(_props, cx) {
     const p = props() ?? {};
+    this.bar = Boolean(p.bar);
     this.demo = Boolean(p.demo);
     this.reading = null;
     this.err = "";
     this.peaks = [];
-    // Compact: the CPU, memory and every disk together; normal: all of it.
-    this.compact = localStorage.getItem("compact") === "1";
     this.cpuHist = []; // this machine's CPU, a reading at a time, for a Mac's bands
+    this.gpuHist = []; // the first GPU's, the same: the sampler keeps none
     this.demoMachines = [];
+    if (this.bar) {
+      // The bar: this machine, always. Nothing to read in a check.
+      this.machine = null;
+      if (checking()) return;
+      this.readBar(cx);
+      cx.timer.every(BAR_EVERY_MS, (cx) => this.readBar(cx));
+      return;
+    }
+    // Compact: the CPU, memory and every disk together; else the details.
+    this.compact = localStorage.getItem("compact") === "1";
+    // The details show: "detail", "procs" (every process) or "ai" (the
+    // agents' usage and limits); with the day, the last day.
+    this.view = "detail";
+    this.day = false;
+    this.dayPts = null;
+    this.dayAt = 0;
+    this.byMem = false;
+    this.ai = null;
+    this.aiErr = "";
+    this.aiAt = 0;
+    // Keys, once the window's been clicked: z, t, a, ← →, r (esc is
+    // keys.json's vitals.close: back, then close).
+    this.h = cx.focus_handle();
     // The machine the agent you're in runs on; else the shown space's.
     const focused = agents().find((a) => a.focused);
     const space = spaces().find((s) => s.active);
     this.machine = focused ? machineOf(focused.address) : space?.machine ?? null;
+    if (checking()) return;
 
     cx.spawn(async (cx) => {
       if (this.demo) await this.startDemo(cx);
@@ -158,22 +247,91 @@ export default class Vitals extends View {
     });
     cx.timer.every(EVERY_MS, (cx) => this.read(cx));
 
-    // Key bindings and `herdr-app do`: vitals.close, vitals.demo, and
-    // vitals.next / vitals.prev for the machine shown.
+    // Key bindings and `herdr-app do`: vitals.close (back, then close),
+    // vitals.demo, vitals.next / vitals.prev for the machine shown,
+    // vitals.day, vitals.procs, vitals.agents, vitals.reconnect, vitals.compact.
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
-        if (c === "close") this.picking ? (this.picking = false) : this.close();
+        if (c === "close") this.back();
         else if (c === "demo") {
           this.demo = !this.demo;
           this.reset();
           if (this.demo) await this.startDemo(cx);
           else this.machine = null;
           this.read(cx);
-        } else if (c === "next" || c === "prev") this.step(c === "next" ? 1 : -1, cx);
+        } else this.command(c, cx);
         cx.notify();
       }
     });
+  }
+
+  // A key's or a command's doing; false if it isn't one.
+  command(c, cx) {
+    switch (c) {
+      case "next":
+      case "prev":
+        this.step(c === "next" ? 1 : -1, cx);
+        break;
+      case "day":
+        this.day = !this.day;
+        this.read(cx, true);
+        break;
+      case "procs":
+        this.show(this.view === "procs" ? "detail" : "procs", cx);
+        break;
+      case "agents":
+        this.show(this.view === "ai" ? "detail" : "ai", cx);
+        break;
+      case "reconnect":
+        // Asked again from the start: the machine's herdr-vitals found again,
+        // and a fresh reading.
+        binaries.delete(this.demo ? "" : this.machine ?? "");
+        this.reset();
+        this.ai = null;
+        this.read(cx, true);
+        break;
+      case "compact":
+        this.compact = !this.compact;
+        localStorage.setItem("compact", this.compact ? "1" : "0");
+        this.read(cx, true);
+        break;
+      case "bymem":
+        this.byMem = true;
+        break;
+      case "bycpu":
+        this.byMem = false;
+        break;
+      default:
+        return false;
+    }
+    return true;
+  }
+
+  // Esc: the dropdown, then back to the details, then the window closes.
+  back() {
+    if (this.picking) this.picking = false;
+    else if (!this.compact && this.view !== "detail") this.view = "detail";
+    else this.shut();
+  }
+
+  show(view, cx) {
+    this.view = view;
+    if (view !== "detail" && this.compact) {
+      this.compact = false;
+      localStorage.setItem("compact", "0");
+    }
+    this.read(cx, true);
+  }
+
+  onKey(e, cx) {
+    const m = e.modifiers ?? {};
+    if (m.control || m.alt || m.platform || this.compact) return;
+    const c = { z: "day", t: "procs", a: "agents", r: "reconnect", left: "prev", right: "next", m: "bymem", c: "bycpu" }[e.key];
+    if (!c) return;
+    this.command(c, cx);
+    cx.stop_propagation();
+    cx.notify();
   }
 
   async startDemo(cx) {
@@ -186,11 +344,14 @@ export default class Vitals extends View {
     this.reading = null;
     this.peaks = [];
     this.cpuHist = [];
+    this.gpuHist = [];
+    this.dayPts = null;
     this.err = "";
   }
 
-  close() {
-    closeOverlay(props().overlay);
+  shut() {
+    const o = props()?.overlay;
+    if (o) closeOverlay(o);
   }
 
   // The machines in the top bar: this one and every connected one; the
@@ -205,7 +366,8 @@ export default class Vitals extends View {
     if (key === this.machine) return;
     this.machine = key;
     this.reset();
-    this.read(cx);
+    this.ai = null;
+    this.read(cx, true);
     cx.notify();
   }
 
@@ -215,19 +377,77 @@ export default class Vitals extends View {
     this.pick(list[(i + d + list.length) % list.length].key, cx);
   }
 
-  read(cx) {
+  // What a reading asks for: in the details, the busiest processes and the
+  // GPUs, and the day now and then while it's shown; every process in the
+  // list of them. Compact, only the machine.
+  request() {
+    const req = this.demo ? { op: "now", demo: true, machine: this.machine } : { op: "now" };
+    if (this.compact) return req;
+    if (this.view === "procs") return { ...req, top: 1000 };
+    req.top = BUSIEST;
+    req.gpu = true;
+    if (this.day && (!this.dayPts || Date.now() - this.dayAt > DAY_EVERY_MS)) req.day = true;
+    return req;
+  }
+
+  read(cx, now = false) {
+    if (this.view === "ai" && !this.compact && (now || Date.now() - this.aiAt > AI_EVERY_MS)) this.readAI(cx);
     if (this.reading_) return;
     this.reading_ = true;
     const machine = this.machine;
-    const req = this.demo ? { op: "now", demo: true, machine } : { op: "now" };
+    const req = this.request();
     cx.spawn(async (cx) => {
       try {
-        const r = await ask(req, this.demo ? null : machine);
+        const r = await readNow(req, this.demo ? null : machine);
         if (machine !== this.machine) return;
         this.take(r);
         this.err = "";
       } catch (e) {
         if (machine === this.machine) this.err = String(e?.message ?? e);
+      } finally {
+        this.reading_ = false;
+      }
+      cx.notify();
+    });
+  }
+
+  readAI(cx) {
+    if (this.aiReading) return;
+    this.aiReading = true;
+    this.aiAt = Date.now();
+    const machine = this.machine;
+    cx.spawn(async (cx) => {
+      try {
+        const res = await ask(this.demo ? { op: "ai", demo: true } : { op: "ai" }, this.demo ? null : machine);
+        if (machine === this.machine) {
+          this.ai = res;
+          this.aiErr = "";
+        }
+      } catch (e) {
+        if (machine === this.machine) this.aiErr = String(e?.message ?? e);
+      } finally {
+        this.aiReading = false;
+      }
+      cx.notify();
+    });
+  }
+
+  // The bar's reading: the window's, if it read this machine a moment ago.
+  readBar(cx) {
+    if (this.reading_ || window()?.visible === false) return;
+    const l = latest.get("");
+    if (l && Date.now() - l.at < BAR_EVERY_MS) {
+      this.reading = l.r;
+      cx.notify();
+      return;
+    }
+    this.reading_ = true;
+    cx.spawn(async (cx) => {
+      try {
+        this.reading = await readNow({ op: "now" }, null);
+        this.err = "";
+      } catch (e) {
+        this.err = String(e?.message ?? e);
       } finally {
         this.reading_ = false;
       }
@@ -241,6 +461,11 @@ export default class Vitals extends View {
     if (!this.cpuHist.length && r.history?.length) this.cpuHist = r.history.map((p) => p.c).slice(-HISTORY_BANDS);
     if (!r.warming) this.cpuHist.push(r.cpu);
     if (this.cpuHist.length > HISTORY_BANDS) this.cpuHist = this.cpuHist.slice(-HISTORY_BANDS);
+    if (r.gpus?.length) this.gpuHist = [...this.gpuHist, r.gpus[0].Util].slice(-240);
+    if (r.day) {
+      this.dayPts = r.day;
+      this.dayAt = Date.now();
+    }
     this.reading = r;
     const levels = this.bands().map((v) => Math.round((Math.max(0, Math.min(100, v)) / 100) * SEGMENTS));
     this.peaks = levels.map((lit, i) => {
@@ -269,7 +494,7 @@ export default class Vitals extends View {
     return this.cpuHist.slice();
   }
 
-  // ── drawing ────────────────────────────────────────────────────────────
+  // ── drawing: compact ───────────────────────────────────────────────────
 
   // The equalizer: segments lit from the bottom, coloured by height, the
   // unlit ones faint; a band's peak cap a brighter segment above.
@@ -326,15 +551,345 @@ export default class Vitals extends View {
       .child(div().flex_1().h(1).bg(o.line));
   }
 
-  // The history strip: the sampler's last minutes of CPU, a thin column a
-  // reading, coloured by level.
-  strip(o, w) {
-    const hs = (this.reading?.history ?? []).slice(-Math.floor(w / 4));
-    return h_flex().flex_none().h(28).items_end().gap(1).children(hs.map((p) => {
-      const v = Math.max(0, Math.min(100, p.c));
-      return div().flex_none().w(3).h(Math.max(1, Math.round(0.28 * v))).rounded(1)
-        .bg(v >= 90 ? o.fix : v >= 80 ? o.work : tint(o.review, 0.75));
-    }));
+  // The CPU now: the equalizer, and how busy beside it.
+  cpuNow(o, r, w) {
+    const cpuSub = r && (r.os === "linux" || r.os === "windows") ? `user ${Math.round(r.user)} · sys ${Math.round(r.system)}${r.iowait >= 1 ? ` · io ${Math.round(r.iowait)}` : ""}` : "";
+    return h_flex().flex_none().gap(14).items_end()
+      .child(this.equalizer(o, w - 92))
+      .child(v_flex().flex_none().w(78).gap(2).items_end()
+        .child(div().text_size(30).font_semibold().font_family(MONO).text_color(r ? levelColor(o, pctLevel(r.cpu)) : o.dim)
+          .child(r && !r.warming ? `${Math.round(r.cpu)}` : "–"))
+        .child(div().text_size(11).text_color(o.dim).child("% busy"))
+        .child(div().text_size(10.5).text_color(o.dim).child(cpuSub)));
+  }
+
+  compactBody(o, r) {
+    const w = COMPACT_W - 32;
+    const used = (r?.disks ?? []).reduce((a, d) => a + d.used, 0);
+    const size = (r?.disks ?? []).reduce((a, d) => a + d.size, 0);
+    return [
+      this.headLine(o, r, false),
+      ...(this.err ? [div().text_size(12).text_color(o.fix).child(this.err)] : []),
+      this.section(o, r?.perCore?.length ? `CPU · ${r.perCore.length} cores` : `CPU · the last ${(HISTORY_BANDS * EVERY_MS) / 1000} seconds`, "pulse"),
+      this.cpuNow(o, r, w),
+      div().flex_none().h(6),
+      this.row(o, "Memory", this.meter(o, r?.mem), r ? pct(r.mem) : "", r ? bytesOf(r.memUsed, r.memTotal) : ""),
+      ...(size > 0 ? [this.row(o, "Disk", this.meter(o, (100 * used) / size), pct((100 * used) / size), bytesOf(used, size))] : []),
+    ];
+  }
+
+  // ── drawing: the details, as the popup's ───────────────────────────────
+
+  // What it is, and how it's doing in a word.
+  headLine(o, r, about) {
+    const levelCol = levelColor(o, r?.level);
+    const what = r ? (about ? [r.release || r.os, r.kernel, r.arch, `${r.cores} cores`, r.uptime && `up ${r.uptime}`] : [r.release || r.os, `${r.cores} cores`, `up ${r.uptime}`]) : [];
+    return h_flex().flex_none().gap(8).items_center()
+      .child(div().flex_none().text_size(15).font_semibold().text_color(o.fg).child(r?.host ?? (this.err ? "Not answering" : "Reading…")))
+      .when(Boolean(r), (el) => el.child(h_flex().flex_none().h(20).px(7).gap(5).items_center().rounded(5).bg(tint(levelCol, 0.15))
+        .child(div().w(6).h(6).rounded_full().bg(levelCol))
+        .child(div().text_size(10.5).font_semibold().text_color(levelCol).child(r.level === "ok" ? "OK" : `${r.level.toUpperCase()} ${r.why}`))))
+      .child(div().flex_1())
+      .when(Boolean(r), (el) => el.child(div().min_w(0).truncate().text_size(11.5).text_color(o.dim).child(what.filter(Boolean).join(" · "))));
+  }
+
+  // A graph's heading: its name, its reading in the graph's colour (its
+  // level's, when it wants a look), more about it dim.
+  heading(o, name, value, more, color) {
+    return h_flex().flex_none().h(18).gap(8).items_center()
+      .child(div().flex_none().text_size(10.5).font_semibold().text_color(o.muted).child(name))
+      .child(div().flex_none().font_family(MONO).text_size(12).font_semibold().text_color(color).child(value))
+      .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(o.dim).child(more ?? ""));
+  }
+
+  // The rule over a graph, in its colour but quieter, saying what reaches
+  // its top.
+  ceiling(o, hue, label) {
+    return h_flex().flex_none().h(12).gap(6).items_center()
+      .child(div().flex_1().h(1).bg(tint(hue, 0.4)))
+      .child(div().flex_none().font_family(MONO).text_size(10).text_color(o.dim).child(label));
+  }
+
+  // A graph: a column a value, the newest on the right, its top bright and
+  // the rest soft; a moment that wanted a look yellow, one that wanted you
+  // red. A gap (-1) is where there's nothing.
+  graph(o, vals, w, h, top, hue, levelOf) {
+    const n = colsFor(w);
+    const vs = vals.slice(-n);
+    const empty = (k) => div().flex_none().w(COL_W).h(1).bg(tint(o.line, k));
+    return h_flex().flex_none().w(w).h(h).items_end().gap(COL_GAP).children([
+      ...Array.from({ length: n - vs.length }, () => empty(0.7)),
+      ...vs.map((v) => {
+        if (v == null || v < 0) return empty(0.25);
+        const ph = top > 0 ? Math.min(h, (v / top) * h) : 0;
+        if (ph < 0.5) return empty(0.7);
+        const c = levelHue(o, hue, levelOf(v));
+        const hh = Math.max(1, Math.round(ph));
+        if (hh <= 2) return div().flex_none().w(COL_W).h(hh).bg(c);
+        return v_flex().flex_none().w(COL_W).h(hh).child(div().flex_none().h(2).bg(c)).child(div().flex_1().bg(tint(c, 0.32)));
+      }),
+    ]);
+  }
+
+  chart(o, { name, value, more, hue, level = "ok", w, vals, h, top, label, levelOf = calm }) {
+    return v_flex().flex_none().w(w).gap(2)
+      .child(this.heading(o, name, value, more, levelHue(o, hue, level)))
+      .child(this.ceiling(o, hue, this.day ? `${label} · 24h` : label))
+      .child(this.graph(o, vals, w, h, top, hue, levelOf));
+  }
+
+  // A graph's values: the sampler's last minutes, or with the day on, its
+  // last day, a column the most its minutes got.
+  series(r, w, pick, dayPick = pick) {
+    if (this.day) return dayColumns(this.dayPts, colsFor(w), dayPick);
+    return (r.history ?? []).map(pick);
+  }
+
+  // Each core now, a small bar each.
+  coreStrip(o, hue, cores, w) {
+    const n = cores.length;
+    const cw = Math.max(3, Math.min(12, Math.floor((w - 44) / n) - 2));
+    return h_flex().flex_none().gap(8).items_center()
+      .child(div().flex_none().w(36).text_size(10.5).text_color(o.dim).child("cores"))
+      .child(h_flex().flex_1().min_w(0).flex_wrap().gap(2).children(cores.map((v) => {
+        const lit = Math.round((Math.max(0, Math.min(100, v)) / 100) * 12);
+        return v_flex().flex_none().w(cw).h(12).justify_end().bg(tint(o.line, 0.35)).rounded(1)
+          .child(div().w_full().h(lit).rounded(1).bg(levelHue(o, hue, pctLevel(v))));
+      })));
+  }
+
+  // When the day's graph's parts were.
+  timeAxis(o) {
+    return h_flex().flex_none().justify_between().text_size(10).font_family(MONO).text_color(o.dim)
+      .children(["24h ago", "18h", "12h", "6h", "now"].map((s) => div().child(s)));
+  }
+
+  // The CPU across the width, its cores under it; then load and memory
+  // beside network, disk traffic and the GPUs.
+  graphs(o, H, r, w) {
+    const colW = Math.floor((w - 24) / 2);
+    let cpuMore = "";
+    if (r.os !== "darwin") cpuMore = `user ${pct(r.user)} · system ${pct(r.system)}${r.os === "linux" ? ` · iowait ${pct(r.iowait)}` : ""}`;
+    const out = [this.chart(o, { name: "CPU", value: r.warming ? "–" : pct(r.cpu), more: cpuMore, hue: H.cpu, level: pctLevel(r.cpu), w,
+      vals: this.series(r, w, (p) => p.c, (p) => Math.max(p.c, p.cx ?? 0)), h: 64, top: 100, label: "100%", levelOf: pctLevel })];
+    if (this.day) out.push(this.timeAxis(o));
+    else if ((r.perCore ?? []).length > 1) out.push(this.coreStrip(o, H.cpu, r.perCore, w));
+
+    const left = [];
+    if (r.os !== "windows") {
+      // Windows has no load average.
+      left.push(this.chart(o, { name: "LOAD", value: `${(r.loadPerCore ?? 0).toFixed(2)} a core`, more: r.load.map((l) => l.toFixed(2)).join(" "),
+        hue: H.load, level: loadLevel(r.loadPerCore), w: colW, vals: this.series(r, colW, (p) => p.l, (p) => Math.max(p.l, p.lx ?? 0)),
+        h: 40, top: 2, label: "2.00", levelOf: loadLevel }));
+    }
+    let memMore = bytesOf(r.memUsed, r.memTotal);
+    if (r.swapTotal > 0) memMore += ` · swap ${bytesOf(r.swapUsed ?? 0, r.swapTotal)}`;
+    left.push(this.chart(o, { name: "MEMORY", value: pct(r.mem), more: memMore, hue: H.mem, level: pctLevel(r.mem), w: colW,
+      vals: this.series(r, colW, (p) => p.m), h: 40, top: 100, label: "100%", levelOf: pctLevel }));
+
+    // Traffic has no ceiling of its own: the graph's top is the most of
+    // what it shows, and the rule says what that was.
+    const right = [];
+    const netVals = this.series(r, colW, (p) => p.n);
+    const netTop = Math.max(64 * 1024, ...netVals);
+    right.push(this.chart(o, { name: "NETWORK", value: `↓ ${perSec(r.netRx)}`, more: `↑ ${perSec(r.netTx)}`, hue: H.net, w: colW,
+      vals: netVals, h: 40, top: netTop, label: perSec(netTop) }));
+    if (r.hasDiskIO) {
+      const ioVals = this.series(r, colW, (p) => p.d);
+      const ioTop = Math.max(1 << 20, ...ioVals);
+      right.push(this.chart(o, { name: "DISK IO", value: `read ${perSec(r.diskRead)}`, more: `write ${perSec(r.diskWrite)}`, hue: H.disk, w: colW,
+        vals: ioVals, h: 40, top: ioTop, label: perSec(ioTop) }));
+    }
+    (r.gpus ?? []).forEach((g, i) => {
+      const name = r.gpus.length > 1 ? `GPU ${i}` : "GPU";
+      const more = `${(g.MemUsed / 1024).toFixed(1)}G of ${(g.MemTotal / 1024).toFixed(0)}G · ${Math.round(g.Temp)}°C`;
+      const ls = [pctLevel(g.Util), g.Temp >= 90 ? "hot" : g.Temp >= 80 ? "warn" : "ok"];
+      const l = ls.includes("hot") ? "hot" : ls.includes("warn") ? "warn" : "ok";
+      // The sampler keeps no GPU history: no day of it.
+      if (i === 0 && !this.day) {
+        right.push(this.chart(o, { name, value: pct(g.Util), more, hue: H.gpu, level: l, w: colW, vals: this.gpuHist, h: 40, top: 100,
+          label: "100%", levelOf: pctLevel }));
+      } else right.push(this.heading(o, name, pct(g.Util), more, levelHue(o, H.gpu, l)));
+    });
+    out.push(div().flex_none().h(4));
+    out.push(h_flex().flex_none().gap(24).items_start()
+      .child(v_flex().flex_none().w(colW).gap(12).children(left))
+      .child(v_flex().flex_none().w(colW).gap(12).children(right)));
+    return out;
+  }
+
+  // A gauge: a bar filled to pct, in a colour.
+  gauge(o, p, w, color) {
+    const fill = Math.round((Math.max(0, Math.min(100, p ?? 0)) / 100) * w);
+    return div().flex_none().w(w).h(8).rounded(2).bg(tint(o.line, 0.45))
+      .child(div().h_full().w(p > 0 ? Math.max(2, fill) : 0).rounded(2).bg(color));
+  }
+
+  listTitle(o, name, note) {
+    return h_flex().flex_none().h(18).gap(8).items_center()
+      .child(div().flex_none().text_size(10.5).font_semibold().text_color(o.muted).child(name))
+      .when(Boolean(note), (el) => el.child(div().min_w(0).truncate().text_size(11).text_color(o.dim).child(note)));
+  }
+
+  // Every filesystem: how full, what's free, and when it won't be, if it's
+  // filling.
+  filesystems(o, H, r, w) {
+    const rows = (r.disks ?? []).map((d) => h_flex().flex_none().h(20).gap(8).items_center()
+      .child(div().flex_none().w(64).truncate().font_family(MONO).text_size(11.5).text_color(o.fg).child(diskName(d.mount)))
+      .child(this.gauge(o, d.pct, Math.max(40, w - 64 - 40 - 150 - 24), levelHue(o, H.disk, d.level)))
+      .child(div().flex_none().w(40).flex().justify_end().font_family(MONO).text_size(11.5).text_color(levelHue(o, o.fg, d.level)).child(pct(d.pct)))
+      .child(h_flex().flex_none().w(150).gap(6).text_size(11)
+        .child(div().text_color(o.dim).child(`${bytes(d.free ?? d.size - d.used)} free`))
+        .when(Boolean(d.full), (el) => el.child(div().font_semibold().text_color(levelColor(o, d.fullLevel)).child(`full ${d.full}`)))));
+    return v_flex().flex_none().w(w).gap(2)
+      .child(this.listTitle(o, "FILESYSTEMS"))
+      .children(rows.length ? rows : [div().text_size(11).text_color(o.dim).child("None worth showing.")]);
+  }
+
+  // A process: its CPU (a core is 100%), memory, threads, pid and name;
+  // with a bar of what it's sorted by, as a share of the most on the list.
+  procRow(o, H, p, w, bar = null) {
+    const cell = (wd, text, color = o.dim) => div().flex_none().w(wd).flex().justify_end().font_family(MONO).text_size(11).text_color(color).child(text);
+    return h_flex().flex_none().h(19).gap(8).items_center()
+      .when(Boolean(bar), (el) => el.child(this.gauge(o, bar?.pct, 120, bar?.color)))
+      .child(cell(54, pct(p.cpu), levelHue(o, o.fg, p.level)))
+      .child(cell(60, bytes(p.rss), o.fg))
+      .child(cell(36, p.threads ? String(p.threads) : ""))
+      .child(cell(56, String(p.pid)))
+      .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(o.fg).child(p.name));
+  }
+
+  procHead(o, bar) {
+    const cell = (wd, text, on, cmd) => div().id(`sort-${text}`).flex_none().w(wd).flex().justify_end().text_size(10.5).font_semibold()
+      .text_color(on ? o.fg : o.dim).when(Boolean(cmd), (el) => el.cursor_pointer().on_click((_e, cx) => {
+        this.command(cmd, cx);
+        cx.notify();
+      })).child(text);
+    return h_flex().flex_none().h(18).gap(8).items_center()
+      .when(bar, (el) => el.child(div().flex_none().w(120)))
+      .child(cell(54, "CPU", bar && !this.byMem, bar && "bycpu"))
+      .child(cell(60, "MEM", bar && this.byMem, bar && "bymem"))
+      .child(cell(36, "THR"))
+      .child(cell(56, "PID"))
+      .child(div().flex_1().pl(2).text_size(10.5).font_semibold().text_color(o.dim).child("PROCESS"));
+  }
+
+  busiest(o, H, r, w) {
+    const top = (r.top ?? []).slice(0, BUSIEST);
+    return v_flex().flex_none().w(w).gap(2)
+      .child(this.listTitle(o, "BUSIEST", "t for every process"))
+      .child(this.procHead(o, false))
+      .children(top.length ? top.map((p) => this.procRow(o, H, p, w))
+        : [div().text_size(11).text_color(o.dim).child("Reading… a process needs two readings for its CPU.")]);
+  }
+
+  detailBody(o, H, r, w) {
+    const colW = Math.floor((w - 24) / 2);
+    if (!r) return [this.headLine(o, r, true), ...(this.err ? [div().text_size(12).text_color(o.fix).child(this.err)] : [])];
+    return [
+      this.headLine(o, r, true),
+      ...(this.err ? [div().text_size(12).text_color(o.fix).child(this.err)] : []),
+      div().flex_none().h(2),
+      ...this.graphs(o, H, r, w),
+      div().flex_none().h(6),
+      h_flex().flex_none().gap(24).items_start()
+        .child(this.filesystems(o, H, r, colW))
+        .child(this.busiest(o, H, r, colW)),
+    ];
+  }
+
+  // Every process, by CPU or memory.
+  procsBody(o, H, r, w) {
+    if (!r) return [this.headLine(o, r, true)];
+    const sum = [`${(r.processes ?? 0).toLocaleString()} processes`];
+    if (r.threads > 0) sum.push(`${r.threads.toLocaleString()} threads`);
+    sum.push(`CPU ${pct(r.cpu)} of ${r.cores} cores`, `memory ${bytesOf(r.memUsed, r.memTotal)}`);
+    const ps = (r.top ?? []).slice();
+    if (this.byMem) ps.sort((a, b) => b.rss - a.rss);
+    // The bars: a share of the most on the list; a core at least, so an
+    // idle machine's stay short.
+    const most = this.byMem ? Math.max(1, ...ps.map((p) => p.rss)) : Math.max(100, ...ps.map((p) => p.cpu));
+    return [
+      this.headLine(o, r, true),
+      ...(this.err ? [div().text_size(12).text_color(o.fix).child(this.err)] : []),
+      div().text_size(11.5).text_color(o.dim).child(sum.join(" · ")),
+      div().flex_none().h(4),
+      this.procHead(o, true),
+      ...(ps.length ? ps.slice(0, PROC_ROWS).map((p) => this.procRow(o, H, p, w, {
+        pct: (100 * (this.byMem ? p.rss : p.cpu)) / most,
+        color: this.byMem ? H.mem : levelHue(o, H.cpu, p.level),
+      })) : [div().text_size(11).text_color(o.dim).child("Reading… a process needs two readings for its CPU.")]),
+    ];
+  }
+
+  // The agents' accounts: each limit, how fast its agents are using it, and
+  // the agents on it.
+  aiBody(o, H, w) {
+    const ai = this.ai;
+    const head = h_flex().flex_none().gap(8).items_center()
+      .child(div().text_size(15).font_semibold().text_color(o.fg).child("AI usage and limits"))
+      .child(div().flex_1())
+      .child(div().text_size(11.5).text_color(o.dim).child(this.day ? "the last day" : "the last 3 hours"));
+    if (!ai) return [head, div().text_size(12).text_color(this.aiErr ? o.fix : o.dim).child(this.aiErr || "Reading…")];
+    const span = this.day ? 288 : 36; // five-minute values
+    const out = [head];
+    if (this.aiErr) out.push(div().text_size(12).text_color(o.fix).child(this.aiErr));
+    if (!ai.accounts.length) out.push(div().text_size(12).text_color(o.dim).child("No Claude or Codex login found on this machine."));
+    for (const a of ai.accounts) {
+      const lc = levelColor(o, a.level);
+      out.push(div().flex_none().h(4));
+      out.push(h_flex().flex_none().gap(8).items_center()
+        .child(div().flex_none().text_size(13).font_semibold().text_color(o.fg).child(a.name))
+        .child(div().flex_none().text_size(11.5).text_color(o.dim).child([a.kind === "codex" ? "Codex" : "Claude", a.plan].filter((x) => x && x !== a.name).join(" · ")))
+        .when(a.level !== "ok", (el) => el.child(h_flex().flex_none().h(18).px(6).gap(4).items_center().rounded(5).bg(tint(lc, 0.15))
+          .child(div().text_size(10.5).font_semibold().text_color(lc).child(a.level.toUpperCase()))))
+        .child(div().flex_1())
+        .when(Boolean(a.credits), (el) => el.child(div().text_size(11).text_color(o.dim).child(a.credits)))
+        .when(Boolean(a.ago), (el) => el.child(div().text_size(11).text_color(o.dim).child(`as of ${a.ago}`))));
+      if (a.err) out.push(div().text_size(11.5).text_color(o.fix).child(a.err));
+      for (const l of a.limits) {
+        out.push(h_flex().flex_none().h(20).gap(8).items_center()
+          .child(div().flex_none().w(70).truncate().text_size(11.5).text_color(l.active ? o.fg : o.dim).child(l.label))
+          .child(this.gauge(o, l.percent, 260, levelColor(o, l.level)))
+          .child(div().flex_none().w(44).flex().justify_end().font_family(MONO).text_size(11.5).text_color(levelHue(o, o.fg, l.level)).child(pct(l.percent)))
+          .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(o.dim).child(`resets ${l.resets}${l.active ? " · the one that binds now" : ""}`)));
+      }
+      // How fast its agents are using it: only where the agents are known.
+      const usage = spread((a.usage ?? []).slice(-span), colsFor(w));
+      const utop = Math.max(1000, ...usage);
+      if (ai.agents.length) out.push(this.chart(o, { name: "TOKENS A MINUTE", value: Math.round(a.rate ?? 0).toLocaleString(), more: "its agents, now", hue: H.usage, w,
+        vals: usage, h: 36, top: utop, label: `${Math.round(utop).toLocaleString()}/min` }));
+      const rows = ai.agents.filter((g) => g.account === a.key);
+      for (const g of rows) {
+        const sc = { working: o.work, blocked: o.need, done: o.review }[g.status] ?? o.dim;
+        out.push(h_flex().flex_none().h(19).gap(8).items_center()
+          .child(div().flex_none().w(6).h(6).rounded_full().bg(sc))
+          .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(o.fg).child(g.title))
+          .child(div().flex_none().text_size(11).text_color(o.dim).child([g.space, g.model].filter(Boolean).join(" · ")))
+          .child(div().flex_none().w(70).flex().justify_end().font_family(MONO).text_size(11).text_color(o.fg).child(`${Math.round(g.rate).toLocaleString()}/min`)));
+      }
+    }
+    if (!ai.agents.length && ai.accounts.length) {
+      out.push(div().flex_none().h(4));
+      out.push(div().text_size(11).text_color(o.dim).child("Each agent's own usage comes from herdr's TUI, which isn't running here: these are the accounts' limits."));
+    }
+    return out;
+  }
+
+  // The keys, as the popup's footer has them: each a click too.
+  footer(o) {
+    const k = (keys, label, cmd) => key(o, keys, label, (cx) => {
+      if (cmd === "close") this.back();
+      else this.command(cmd, cx);
+      cx.notify();
+    }, `key-${cmd}`);
+    return h_flex().flex_none().h(36).px(16).gap(16).items_center().border_t_1().border_color(o.line).bg(tint(o.sunk, 0.6))
+      .child(k(["esc"], this.view === "detail" ? "close" : "back", "close"))
+      .child(k(["z"], this.day ? "last minutes" : "last day", "day"))
+      .child(k(["←", "→"], "machines", "next"))
+      .child(k(["t"], this.view === "procs" ? "details" : "processes", "procs"))
+      .child(k(["a"], this.view === "ai" ? "details" : "agents", "agents"))
+      .child(k(["r"], "reconnect", "reconnect"));
   }
 
   // The title bar, what you drag the window by: the name, and the machine
@@ -379,97 +934,84 @@ export default class Vitals extends View {
       .child(Popup.new("machines", trigger).anchor("top_left").when(Boolean(this.picking), (el) => el.content(options)))
       .child(div().flex_1())
       .when(this.demo, (el) => el.child(div().flex_none().text_size(11).text_color(o.dim).child("demo")))
-      // Compact or normal: a click switches, and it's kept.
+      // Compact or the details: a click switches, and it's kept.
       .child(stop(h_flex().id("size").flex_none().h(22).px(6).gap(4).items_center().rounded(5).cursor_pointer()
         .hover((s) => s.bg(t.hover)).on_click((_e, cx) => {
-          this.compact = !this.compact;
-          localStorage.setItem("compact", this.compact ? "1" : "0");
+          this.command("compact", cx);
           cx.notify();
         }))
         .child(icon(this.compact ? "expand" : "collapse", o.muted, 12))
         .child(div().text_size(11).text_color(o.muted).child(this.compact ? "More" : "Less")))
       .child(stop(h_flex().id("close").flex_none().w(22).h(22).items_center().justify_center().rounded(5).cursor_pointer()
-        .hover((s) => s.bg(t.hover)).on_click(() => this.close()))
+        .hover((s) => s.bg(t.hover)).on_click(() => this.shut()))
         .child(icon("cross", o.muted, 12)));
   }
 
-  render() {
-    const t = theme();
-    const o = tones(t);
-    const r = this.reading;
-    const w = WINDOW_W - 32;
-    const mem = r ? bytesOf(r.memUsed, r.memTotal) : "";
-    const netMax = 125e6; // a gigabit, full
-    const netPct = (b) => (b > 0 ? Math.min(100, (Math.log10(b + 1) / Math.log10(netMax)) * 100) : 0);
-    const levelCol = levelColor(o, r?.level);
-    const cpuSub = r && (r.os === "linux" || r.os === "windows") ? `user ${Math.round(r.user)} · sys ${Math.round(r.system)}${r.iowait >= 1 ? ` · io ${Math.round(r.iowait)}` : ""}` : "";
+  // ── the status bar's line ──────────────────────────────────────────────
 
-    const c = this.compact;
-    const used = (r?.disks ?? []).reduce((a, d) => a + d.used, 0);
-    const size = (r?.disks ?? []).reduce((a, d) => a + d.size, 0);
-    return v_flex()
-      .id("vitals")
-      .w(WINDOW_W)
-      .when(!c, (el) => el.h(NORMAL_H))
-      .bg(t.popover)
-      .text_size(12.5)
-      .on_size_change((size, cx) => {
-        if (Math.abs(size.width - (this.width ?? 0)) > 8) {
-          this.width = size.width;
-          cx.notify();
-        }
-      })
-      .child(this.topBar(t, o))
-      // Everything under the top bar scrolls, so a short window still reaches
-      // the disks.
-      .child(
-        v_flex().id("vitals-body").when(!c, (el) => el.flex_1().min_h(0).overflow_y_scrollbar()).px(16).py(12).gap(8)
-          // What it is, and how it's doing in a word.
-          .child(h_flex().flex_none().gap(8).items_center()
-            .child(div().text_size(15).font_semibold().text_color(o.fg).child(r?.host ?? (this.err ? "Not answering" : "Reading…")))
-            .when(Boolean(r), (el) => el.child(div().min_w(0).truncate().text_size(11.5).text_color(o.dim)
-              .child(`${r.release || r.os} · ${r.cores} cores · up ${r.uptime}`)))
-            .child(div().flex_1())
-            .when(Boolean(r), (el) => el.child(h_flex().flex_none().h(20).px(7).gap(5).items_center().rounded(5).bg(tint(levelCol, 0.15))
-              .child(div().w(6).h(6).rounded_full().bg(levelCol))
-              .child(div().text_size(10.5).font_semibold().text_color(levelCol).child(r.level === "ok" ? "OK" : `${r.level.toUpperCase()} ${r.why}`)))))
-          .when(Boolean(this.err), (el) => el.child(div().text_size(12).text_color(o.fix).child(this.err)))
-          // The CPU, as an equalizer.
-          .child(this.section(o, r?.perCore?.length ? `CPU · ${r.perCore.length} cores` : `CPU · the last ${(HISTORY_BANDS * EVERY_MS) / 1000} seconds`, "pulse"))
-          .child(h_flex().flex_none().gap(14).items_end()
-            .child(this.equalizer(o, w - 92))
-            .child(v_flex().flex_none().w(78).gap(2).items_end()
-              .child(div().text_size(30).font_semibold().font_family(MONO).text_color(r ? levelColor(o, r.cpu >= 90 ? "hot" : r.cpu >= 80 ? "warn" : "ok") : o.dim)
-                .child(r && !r.warming ? `${Math.round(r.cpu)}` : "–"))
-              .child(div().text_size(11).text_color(o.dim).child("% busy"))
-              .child(div().text_size(10.5).text_color(o.dim).child(cpuSub))))
-          // Compact: memory, and every disk together.
-          .when(c, (el) => el
-            .child(div().flex_none().h(6))
-            .child(this.row(o, "Memory", this.meter(o, r?.mem), r ? `${Math.round(r.mem)}%` : "", mem))
-            .when(size > 0, (el) => el.child(this.row(o, "Disk", this.meter(o, (100 * used) / size), `${Math.round((100 * used) / size)}%`,
-              bytesOf(used, size)))))
-          .when(!c, (el) => this.full(el, o, r, w, mem, netPct)),
-      );
+  // A small graph: the last few readings, a thin column each.
+  spark(o, vals, top, hue, levelOf) {
+    const vs = vals.slice(-14);
+    return h_flex().flex_none().h(12).items_end().gap(1).children([
+      ...Array.from({ length: 14 - vs.length }, () => div().flex_none().w(2).h(1).bg(tint(o.line, 0.7))),
+      ...vs.map((v) => div().flex_none().w(2).h(Math.max(1, Math.min(12, Math.round((v / top) * 12)))).bg(levelHue(o, hue, levelOf(v)))),
+    ]);
   }
 
-  // Normal: the history strip, memory and load, network and each disk.
-  full(el, o, r, w, mem, netPct) {
-    return el
-          .when(Boolean(r?.history?.length), (el) => el.child(this.strip(o, w)))
-          // Memory, load, network: meters.
-          // Windows has no load average: no Load meter there.
-          .child(this.section(o, r?.os === "windows" ? "Memory" : "Memory and load", "spark"))
-          .child(this.row(o, "Memory", this.meter(o, r?.mem), r ? `${Math.round(r.mem)}%` : "", mem))
-          .when(Boolean(r?.swapTotal), (el) => el.child(this.row(o, "Swap", this.meter(o, r.swap), `${Math.round(r.swap)}%`, bytes(r.swapTotal))))
-          .when(r?.os !== "windows", (el) => el.child(this.row(o, "Load", this.meter(o, Math.min(100, (r?.loadPerCore ?? 0) * 100)), r ? `${r.load[0].toFixed(2)}` : "", r ? `${r.loadPerCore.toFixed(2)} a core` : "")))
-          .child(this.section(o, "Network", "net"))
-          .child(this.row(o, "In", this.meter(o, netPct(r?.netRx), { color: o.accent }), r ? bytes(r.netRx, true) : "", ""))
-          .child(this.row(o, "Out", this.meter(o, netPct(r?.netTx), { color: o.merged }), r ? bytes(r.netTx, true) : "", ""))
-          // Disks.
-          .when(Boolean(r?.disks?.length), (el) => el
-            .child(this.section(o, "Disks", "disk"))
-            .children(r.disks.slice(0, 6).map((d) => this.row(o, diskName(d.mount),
-              this.meter(o, d.pct), `${Math.round(d.pct)}%`, `of ${bytes(d.size)}`))));
+  renderBar() {
+    const t = theme();
+    const o = tones(t);
+    const H = hues(t);
+    const r = this.reading;
+    const hist = r?.history ?? [];
+    const lc = levelColor(o, r?.level);
+    const label = (s) => div().flex_none().text_size(10.5).font_semibold().text_color(o.dim).child(s);
+    const value = (s, color) => div().flex_none().font_family(MONO).text_size(11).text_color(color).child(s);
+    const group = (...kids) => h_flex().flex_none().gap(6).items_center().children(kids);
+    return h_flex().id("vitals-bar").size_full().px(14).gap(14).items_center().overflow_hidden().bg(t.chrome).border_t(1).border_color(t.border)
+      .text_size(11.8).text_color(t.muted).cursor_pointer()
+      .on_click(() => run("mod.open", { name: "vitals" }))
+      .child(icon("pulse", r ? lc : o.dim, 12))
+      .when(!r, (el) => el.child(div().text_color(this.err ? o.fix : o.dim).truncate().child(this.err ? "Vitals: not answering" : "Vitals…")))
+      .when(Boolean(r), (el) => el
+        .child(group(label("CPU"), this.spark(o, hist.map((p) => p.c), 100, H.cpu, pctLevel),
+          value(r.warming ? "–" : pct(r.cpu), levelHue(o, o.fg, pctLevel(r.cpu)))))
+        .child(group(label("MEM"), this.spark(o, hist.map((p) => p.m), 100, H.mem, pctLevel), value(pct(r.mem), levelHue(o, o.fg, pctLevel(r.mem)))))
+        .child(group(label("NET"), value(`↓${bytes(r.netRx)}`, o.fg), value(`↑${bytes(r.netTx)}`, o.fg)))
+        .children((r.disks ?? []).slice(0, 3).map((d) => group(label(diskName(d.mount)),
+          value(pct(d.pct), levelHue(o, o.fg, d.level)),
+          ...(d.full ? [value(`full ${d.full}`, levelColor(o, d.fullLevel))] : []))))
+        .when(r.level !== "ok", (el) => el.child(div().flex_none().text_size(10.5).font_semibold().text_color(lc).child(`${r.level.toUpperCase()} ${r.why}`))));
+  }
+
+  render() {
+    if (this.bar) return this.renderBar();
+    const t = theme();
+    const o = tones(t);
+    const H = hues(t);
+    const r = this.reading;
+    const c = this.compact;
+    const W = c ? COMPACT_W : DETAIL_W;
+    const w = W - 32;
+    const body = c ? this.compactBody(o, r)
+      : this.view === "procs" ? this.procsBody(o, H, r, w)
+      : this.view === "ai" ? this.aiBody(o, H, w)
+      : this.detailBody(o, H, r, w);
+    return v_flex()
+      .id("vitals")
+      .w(W)
+      .when(!c, (el) => el.h(DETAIL_H))
+      .bg(t.popover)
+      .text_size(12.5)
+      .track_focus(this.h)
+      .on_key_down((e, cx) => this.onKey(e, cx))
+      // A click in the window gives it the keys; the press still drags it.
+      .on_mouse_down("left", () => this.h.focus())
+      .child(this.topBar(t, o))
+      // Everything under the top bar scrolls, so a short window still reaches
+      // the bottom.
+      .child(v_flex().id(`vitals-body-${c ? "c" : this.view}`).when(!c, (el) => el.flex_1().min_h(0).overflow_y_scrollbar()).px(16).py(12).gap(8)
+        .children(body))
+      .when(!c, (el) => el.child(this.footer(o)));
   }
 }
