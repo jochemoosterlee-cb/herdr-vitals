@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -137,9 +138,30 @@ func thermalLines(now time.Time) []string {
 	return writeThermal(t.zones())
 }
 
-// keepThermal is the sampler's: the temperature every few seconds, while
-// the app has read this machine in the last few (its window or status bar
-// shown).
+// keptThermal is the sampler's last reading, for its history.
+var keptThermal struct {
+	sync.Mutex
+	c  float64
+	at time.Time
+}
+
+// keptCPUTemp is the sampler's last reading of the temperature, if it's a
+// recent one; 0 if not.
+func keptCPUTemp(now time.Time) float64 {
+	keptThermal.Lock()
+	defer keptThermal.Unlock()
+	if now.Sub(keptThermal.at) > 3*cpuTempKept {
+		return 0
+	}
+	return keptThermal.c
+}
+
+// keepThermal is the sampler's: the temperature every few seconds. Its
+// query is opened when the app first reads this machine (a quarter of a
+// second's CPU, once); from then on it's read for as long as the sampler
+// runs, for the history (a few milliseconds a read), and written for the
+// app's readings while the app has read in the last few seconds (its
+// window or status bar shown).
 func keepThermal(ctx context.Context) {
 	var t *thermalQuery
 	tried := false
@@ -151,15 +173,26 @@ func keepThermal(ctx context.Context) {
 	tick := time.NewTicker(cpuTempKept)
 	defer tick.Stop()
 	for {
-		if fi, err := os.Stat(appAlivePath()); err == nil && time.Since(fi.ModTime()) < 3*cpuTempKept {
-			if t == nil && !tried {
-				tried, t = true, openThermal()
+		fi, err := os.Stat(appAlivePath())
+		alive := err == nil && time.Since(fi.ModTime()) < 3*cpuTempKept
+		if alive && t == nil && !tried {
+			tried, t = true, openThermal()
+		}
+		switch {
+		case t != nil:
+			zones := t.zones()
+			hottest := 0.0
+			for _, z := range zones {
+				hottest = max(hottest, z)
 			}
-			if t != nil {
-				writeThermal(t.zones())
-			} else {
-				writeThermal(nil) // none to read: the app's readings needn't try
+			keptThermal.Lock()
+			keptThermal.c, keptThermal.at = hottest, time.Now()
+			keptThermal.Unlock()
+			if alive {
+				writeThermal(zones)
 			}
+		case alive:
+			writeThermal(nil) // none to read: the app's readings needn't try
 		}
 		select {
 		case <-ctx.Done():

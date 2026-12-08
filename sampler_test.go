@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -145,5 +147,65 @@ func TestGraphsStartFromTheSampler(t *testing.T) {
 	}
 	if got := freshRecent(tg, 2*time.Second, now.Add(time.Minute)); got != nil {
 		t.Error("a minute-old history counted as fresh")
+	}
+}
+
+// A minute's temperature is over the points that had one; none, a gap.
+func TestAMinutesTemperature(t *testing.T) {
+	var m minute
+	base := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC).Unix()
+	m.add(point{T: base, CPUTemp: 80, GPUTemp: 50})
+	m.add(point{T: base + 20, CPUTemp: 96})
+	m.add(point{T: base + 40})
+	done, _ := m.add(point{T: base + 61})
+	if done.CPUTemp != 88 || done.CPUTempMax != 96 || done.GPUTemp != 50 {
+		t.Fatalf("%+v", done)
+	}
+	done, _ = m.add(point{T: base + 121})
+	if done.CPUTemp != 0 || done.CPUTempMax != 0 || done.GPUTemp != 0 {
+		t.Fatalf("a minute without temperatures got %+v", done)
+	}
+}
+
+// Files from before temperatures still load; points without one leave it out.
+func TestPointsWithoutTemperatures(t *testing.T) {
+	var ps []point
+	if err := json.Unmarshal([]byte(`[{"t":1,"c":10,"l":0,"m":50,"n":0,"d":0}]`), &ps); err != nil || len(ps) != 1 || ps[0].CPU != 10 || ps[0].CPUTemp != 0 {
+		t.Fatalf("%v %+v", err, ps)
+	}
+	data, _ := json.Marshal(point{T: 1, CPU: 10})
+	if strings.Contains(string(data), "tc") || strings.Contains(string(data), "tg") {
+		t.Errorf("%s", data)
+	}
+}
+
+// The GPU's temperature only from the app's nvidia-smi cache while it's
+// fresh: the sampler never asks nvidia-smi.
+func TestSampledTemps(t *testing.T) {
+	t.Setenv("HERDR_PLUGIN_STATE_DIR", t.TempDir())
+	now := time.Now()
+	local := target{Name: "this", Origin: "this"}
+	if c, g := sampledTemps(local, &sample{At: now, TempC: 71.26}); c != 71.3 || g != 0 {
+		t.Fatalf("%v %v", c, g)
+	}
+	if err := os.WriteFile(gpuCachePath(), []byte("12, 300, 8188, 54\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, g := sampledTemps(local, &sample{At: now}); g != 54 {
+		t.Fatalf("fresh cache: %v", g)
+	}
+	if _, g := sampledTemps(local, &sample{At: now.Add(time.Minute)}); g != 0 {
+		t.Fatalf("stale cache: %v", g)
+	}
+	if _, g := sampledTemps(local, &sample{At: now, GPUs: []gpu{{Temp: 61}, {Temp: 66}}}); g != 66 {
+		t.Fatalf("the round's own: %v", g)
+	}
+}
+
+func TestTemperatureLevels(t *testing.T) {
+	for c, want := range map[float64]level{94: levelOK, 95: levelWarn, 96: levelWarn, 99.9: levelWarn, 100: levelHot, 101: levelHot} {
+		if got := tempLevel(c); got != want {
+			t.Errorf("%v°C: %v, want %v", c, got, want)
+		}
 	}
 }

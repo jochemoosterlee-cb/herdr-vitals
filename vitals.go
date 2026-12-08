@@ -107,11 +107,20 @@ func loadLevel(l float64) level {
 	return levelOK
 }
 
+// A temperature wants a look from tempWarnC °C, and you from tempHotC: a
+// laptop's CPU peaks at 90–100 °C on a single core's turbo, harmlessly, and
+// throttles itself at about 100–105. The app's mod is told these with each
+// reading, and its bar and graphs go by them.
+const (
+	tempWarnC = 95
+	tempHotC  = 100
+)
+
 func tempLevel(c float64) level {
 	switch {
-	case c >= 90:
+	case c >= tempHotC:
 		return levelHot
-	case c >= 80:
+	case c >= tempWarnC:
 		return levelWarn
 	}
 	return levelOK

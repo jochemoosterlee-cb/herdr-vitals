@@ -16,12 +16,17 @@
   `{ "bar": true }`: this machine's CPU, memory, network and disks in one
   line; a click opens the window.
 - **Temperatures:** the status bar line says "CPU 66° · GPU 53°" (orange
-  from 80 °C, red from 90; each only where there's one to read), and the
-  details have the CPU's temperature over the last minutes beside memory,
-  the GPU's with its graph. On Windows the CPU's is the hottest ACPI thermal
+  from 95 °C, red from 100, the warning level too: a laptop's CPU peaks at
+  90–100 °C on a single core's turbo, harmlessly; each only where there's
+  one to read), and the details have the CPU's and GPU's temperatures over
+  the last minutes beside memory, and over the last day with `z`: the
+  sampler keeps them with the rest (`tc`, `tcx`, `tg` in its points; files
+  without them still load). The GPU's is kept only while the app reads it
+  anyway (nvidia-smi's 10-second cache): no more nvidia-smi, and a laptop's
+  GPU isn't kept awake for it; gaps where no one looked. On Windows the CPU's is the hottest ACPI thermal
   zone (`\Thermal Zone Information(*)\Temperature`, no admin needed): near
-  the CPU, not a core's own. The sampler keeps that query open and reads it
-  every 5 seconds while the app reads; the bar asks nvidia-smi through
+  the CPU, not a core's own. The sampler opens that query when the app first
+  reads and then reads it every 5 seconds while it runs; the bar asks nvidia-smi through
   herdr-vitals' 10-second cache. What doesn't fit the bar whole is left out,
   network and disks first.
 - **`herdr-vitals app` answers more:** `top` (the busiest processes, read only

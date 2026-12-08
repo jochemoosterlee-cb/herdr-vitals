@@ -30,12 +30,12 @@ func TestThermalZones(t *testing.T) {
 	if q != nil && len(lines) != 1 {
 		t.Errorf("hottest %v", lines)
 	}
-	writeThermal([]float64{40, 85.5})
-	if got := thermalLines(time.Now()); len(got) != 1 || got[0] != "85500" {
+	writeThermal([]float64{40, 96.5})
+	if got := thermalLines(time.Now()); len(got) != 1 || got[0] != "96500" {
 		t.Errorf("kept reading %v", got)
 	}
-	s := parseSample(map[string][]string{"temp": {"85500"}}, now)
-	if s.TempC != 85.5 || tempLevel(s.TempC) != levelWarn {
+	s := parseSample(map[string][]string{"temp": {"96500"}}, now)
+	if s.TempC != 96.5 || tempLevel(s.TempC) != levelWarn {
 		t.Errorf("temp %v, level %v", s.TempC, tempLevel(s.TempC))
 	}
 }

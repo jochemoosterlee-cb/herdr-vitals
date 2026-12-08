@@ -193,8 +193,16 @@ function hues(t) {
 const pctLevel = (v) => (v >= 90 ? "hot" : v >= 80 ? "warn" : "ok");
 const loadLevel = (v) => (v >= 1.5 ? "hot" : v >= 1 ? "warn" : "ok");
 const calm = () => "ok";
-// A temperature's level, °C: as herdr-vitals has it.
-const tempLevel = (c) => (c >= 90 ? "hot" : c >= 80 ? "warn" : "ok");
+// A temperature's level, °C: from TEMP_AT.warn it wants a look, from .hot
+// you. herdr-vitals' own (tempWarnC, tempHotC), which each reading says;
+// these until one has.
+const TEMP_AT = { warn: 95, hot: 100 };
+const tempLevel = (c) => (c >= TEMP_AT.hot ? "hot" : c >= TEMP_AT.warn ? "warn" : "ok");
+const takeTempAt = (r) => {
+  if (r?.tempWarn > 0 && r?.tempHot > 0) Object.assign(TEMP_AT, { warn: r.tempWarn, hot: r.tempHot });
+};
+// What a temperature graph reaches to.
+const TEMP_TOP = 110;
 const deg = (c) => `${Math.round(c)}°`;
 // The bar holds a temperature this long when a reading comes without it
 // (the window's compact one has no GPUs).
@@ -606,6 +614,7 @@ export default class Vitals extends View {
   // The bar's reading, and its temperatures, held a while when a reading
   // comes without them.
   takeBar(r) {
+    takeTempAt(r);
     this.reading = r;
     const now = Date.now();
     if (r.tempC > 0) this.cpuT = { c: r.tempC, at: now };
@@ -617,10 +626,12 @@ export default class Vitals extends View {
   // A reading in: the bands' levels, and each band's peak, held a moment
   // then falling.
   take(r) {
+    takeTempAt(r);
     if (!this.cpuHist.length && r.history?.length) this.cpuHist = r.history.map((p) => p.c).slice(-HISTORY_BANDS);
     if (!r.warming) this.cpuHist.push(r.cpu);
     if (this.cpuHist.length > HISTORY_BANDS) this.cpuHist = this.cpuHist.slice(-HISTORY_BANDS);
     if (r.gpus?.length) this.gpuHist = [...this.gpuHist, r.gpus[0].Util].slice(-240);
+    // Only for when the sampler has kept no temperatures yet.
     if (r.tempC > 0) this.tempHist = [...this.tempHist, r.tempC].slice(-240);
     if (r.day) {
       this.dayPts = r.day;
@@ -849,14 +860,23 @@ export default class Vitals extends View {
       vals: this.series(r, colW, (p) => p.m), h: 40, top: 100, label: "100%", levelOf: pctLevel }));
     // The CPU's temperature (on Windows the hottest ACPI thermal zone, the
     // one the firmware cools by: near the CPU, not a core's own), and the
-    // GPU's beside it. Kept here a reading at a time: the sampler keeps none.
-    if (r.tempC > 0) {
+    // GPU's under it, from the sampler's points like the rest (tc, tg; the
+    // GPU's only kept while it's read, so it has gaps). Before the sampler
+    // has kept any, the CPU's readings since the window opened.
+    const hasTemps = (ps) => (ps ?? []).some((p) => p.tc > 0);
+    if (r.tempC > 0 || (this.day ? hasTemps(this.dayPts) : hasTemps(r.history))) {
       const g = r.gpus?.[0];
       const more = [g?.Temp > 0 ? `GPU ${Math.round(g.Temp)}°C` : "", r.os === "windows" ? "thermal zone" : ""].filter(Boolean).join(" · ");
-      const tl = tempLevel(r.tempC);
-      if (this.day) left.push(this.heading(o, "TEMPERATURE", `CPU ${Math.round(r.tempC)}°C`, more, levelHue(o, H.temp, tl)));
-      else left.push(this.chart(o, { name: "TEMPERATURE", value: `CPU ${Math.round(r.tempC)}°C`, more, hue: H.temp, level: tl, w: colW,
-        vals: this.tempHist, h: 40, top: 100, label: "100°C", levelOf: tempLevel }));
+      const tl = r.tempC > 0 ? tempLevel(r.tempC) : "ok";
+      const temp = (k) => (p) => (p[k] > 0 ? p[k] : -1);
+      const cpuVals = this.day || hasTemps(r.history) ? this.series(r, colW, temp("tc"), (p) => Math.max(temp("tc")(p), temp("tcx")(p))) : this.tempHist;
+      const gpuVals = this.series(r, colW, temp("tg"));
+      const parts = [this.chart(o, { name: "TEMPERATURE", value: r.tempC > 0 ? `CPU ${Math.round(r.tempC)}°C` : "CPU –", more, hue: H.temp,
+        level: tl, w: colW, vals: cpuVals, h: 40, top: TEMP_TOP, label: `${TEMP_TOP}°C`, levelOf: tempLevel })];
+      if (gpuVals.some((v) => v > 0)) {
+        parts.push(this.ceiling(o, H.gpu, `GPU · ${TEMP_TOP}°C`), this.graph(o, gpuVals, colW, 24, TEMP_TOP, H.gpu, tempLevel));
+      }
+      left.push(v_flex().flex_none().w(colW).gap(2).children(parts));
     }
 
     // Traffic has no ceiling of its own: the graph's top is the most of

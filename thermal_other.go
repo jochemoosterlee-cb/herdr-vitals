@@ -12,3 +12,6 @@ import (
 func thermalLines(now time.Time) []string { return nil }
 
 func keepThermal(ctx context.Context) {}
+
+// keptCPUTemp: the probe's round has the temperature itself, where it reads one.
+func keptCPUTemp(now time.Time) float64 { return 0 }

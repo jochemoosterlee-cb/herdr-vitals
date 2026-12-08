@@ -94,6 +94,8 @@ type appReading struct {
 	DiskRead  float64    `json:"diskRead"`
 	DiskWrite float64    `json:"diskWrite"`
 	TempC     float64    `json:"tempC"`
+	TempWarn  float64    `json:"tempWarn"` // from these °C a temperature wants a look (tempLevel)
+	TempHot   float64    `json:"tempHot"`  // and from these, you
 	GPUs      []gpu      `json:"gpus"`
 	Disks     []appDisk  `json:"disks"`
 	History   []point    `json:"history"`       // the sampler's last minutes, oldest first
@@ -235,7 +237,7 @@ func readingNow(ctx context.Context, cfg config, req appRequest, now time.Time) 
 // gpuLines is nvidia-smi's line a GPU, where there's nvidia-smi: kept a
 // few seconds, as asking it takes a while (and wakes a laptop's GPU).
 func gpuLines(ctx context.Context, now time.Time) []string {
-	path := filepath.Join(stateDir(), "app-gpu.txt")
+	path := gpuCachePath()
 	if fi, err := os.Stat(path); err == nil && now.Sub(fi.ModTime()) < gpuKept {
 		data, _ := os.ReadFile(path)
 		return strings.Fields(strings.ReplaceAll(string(data), " ", ""))
@@ -256,6 +258,28 @@ func gpuLines(ctx context.Context, now time.Time) []string {
 // gpuKept is how long a GPU reading is used again.
 const gpuKept = 10 * time.Second
 
+func gpuCachePath() string { return filepath.Join(stateDir(), "app-gpu.txt") }
+
+// cachedGPUTemp is the hottest GPU in the app's nvidia-smi cache, if the app
+// has asked for it lately (it's refreshed every gpuKept while it's read); 0
+// if it hasn't, or there's no GPU. It never runs nvidia-smi itself.
+func cachedGPUTemp(now time.Time) float64 {
+	fi, err := os.Stat(gpuCachePath())
+	if err != nil || now.Sub(fi.ModTime()) > gpuKept+5*time.Second || fi.ModTime().After(now.Add(time.Second)) {
+		return 0
+	}
+	data, err := os.ReadFile(gpuCachePath())
+	if err != nil {
+		return 0
+	}
+	s := parseSample(map[string][]string{"gpu": strings.Fields(strings.ReplaceAll(string(data), " ", ""))}, now)
+	hottest := 0.0
+	for _, g := range s.GPUs {
+		hottest = max(hottest, g.Temp)
+	}
+	return hottest
+}
+
 // describe is a reading, from it and the one before, with the busiest top
 // processes.
 func describe(s, prev *sample, ps []point, fills map[string]time.Duration, top int) *appReading {
@@ -272,6 +296,7 @@ func describe(s, prev *sample, ps []point, fills map[string]time.Duration, top i
 		Mem: round1(v.Mem), MemTotal: s.MemTotal, MemUsed: s.MemTotal - min(s.MemAvail, s.MemTotal), Swap: round1(v.Swap),
 		SwapTotal: s.SwapTotal, SwapUsed: s.SwapUsed,
 		NetRx: v.NetRx, NetTx: v.NetTx, HasDiskIO: s.HasDiskIO, DiskRead: v.DiskRead, DiskWrite: v.DiskWrite, TempC: s.TempC, GPUs: s.GPUs,
+		TempWarn: tempWarnC, TempHot: tempHotC,
 		Disks: []appDisk{}, History: ps, Top: []appProc{}, Processes: s.Processes, Threads: s.Threads,
 		Level: levelWord(lv), Why: why,
 	}

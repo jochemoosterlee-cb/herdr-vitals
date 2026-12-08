@@ -204,6 +204,7 @@ func (h *sampled) take(s *sample, cfg config, a *alerts) {
 	}
 	v := derive(prev, s)
 	p := pointOf(s.At, v)
+	p.CPUTemp, p.GPUTemp = sampledTemps(h.t, s)
 	h.recent = append(h.recent, p)
 	if len(h.recent) > recentKept {
 		h.recent = h.recent[len(h.recent)-recentKept:]
@@ -221,4 +222,31 @@ func (h *sampled) take(s *sample, cfg config, a *alerts) {
 	if *cfg.Alerts {
 		a.check(h.t, s, v, h.recent, h.dlog.fills(s.At))
 	}
+}
+
+// sampledTemps is a machine's CPU and GPU temperatures for its point, 0
+// where there's none to be had cheaply. The sampler starts nothing for
+// them:
+//
+//   - the CPU's is the round's own where the probe read one; on Windows
+//     this machine's, the thermal zone the sampler reads every few seconds
+//     anyway (keepThermal: one query kept open, a few milliseconds a read).
+//   - the GPU's is the round's own where the probe asked nvidia-smi (a
+//     machine over ssh); for this machine it's only the app's 10-second
+//     nvidia-smi cache, and only while that's fresh: while the app's window
+//     or status bar is reading the GPU. Asking nvidia-smi more, or while no
+//     one looks, would keep a laptop's GPU awake; so the GPU's history has
+//     gaps where no one was looking.
+func sampledTemps(t target, s *sample) (cpu, gpu float64) {
+	cpu = s.TempC
+	if cpu <= 0 && t.local() {
+		cpu = keptCPUTemp(s.At)
+	}
+	for _, g := range s.GPUs {
+		gpu = max(gpu, g.Temp)
+	}
+	if len(s.GPUs) == 0 && t.local() {
+		gpu = cachedGPUTemp(s.At)
+	}
+	return round1(cpu), round1(gpu)
 }

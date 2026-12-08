@@ -420,8 +420,12 @@ difference between two readings, worked out here. Traffic counts real
 interfaces only (not loopback, containers or VPN tunnels, which would count
 it twice) and whole disks (not their partitions).
 
-The sampler is the same, lighter: no processes or temperatures, and this
-machine read straight from `/proc`, with no shell. herdr's startup hook
+The sampler is the same, lighter: no processes or temperature sensors, and
+this machine read straight from `/proc`, with no shell. It keeps this
+machine's temperatures where they're read anyway: Windows' thermal zone (the
+sampler's own query, every 5 seconds), and the GPU's only while the app is
+reading it (nvidia-smi's 10-second cache), so a laptop's GPU isn't woken for
+it. herdr's startup hook
 starts it, detached; a lock keeps it to one; it goes when herdr does, and
 starts again as the new program when the plugin's updated. It keeps the
 last few minutes and the last day of every machine, a file each under the

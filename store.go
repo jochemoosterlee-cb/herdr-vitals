@@ -24,6 +24,12 @@ type point struct {
 	Mem     float64 `json:"m"` // %
 	Net     float64 `json:"n"` // bytes a second, in and out
 	Disk    float64 `json:"d"` // bytes a second, read and written
+	// Temperatures, °C; 0 (left out) where there was none to read: older
+	// files have none, and a GPU's is only had while it's being read anyway
+	// (see sampledTemps).
+	CPUTemp    float64 `json:"tc,omitempty"`
+	CPUTempMax float64 `json:"tcx,omitempty"`
+	GPUTemp    float64 `json:"tg,omitempty"`
 }
 
 func pointOf(at time.Time, v vitals) point {
@@ -108,9 +114,10 @@ func (h *history) seed(ps []point) {
 
 // minute adds up a minute's points into one.
 type minute struct {
-	start int64 // its first second
-	n     float64
-	sum   point
+	start  int64 // its first second
+	n      float64
+	sum    point
+	nc, ng float64 // its points with a CPU's, a GPU's temperature
 }
 
 // add takes a point in, returning the minute before it if this one starts
@@ -134,12 +141,30 @@ func (m *minute) add(p point) (point, bool) {
 	m.sum.Disk += p.Disk
 	m.sum.CPUMax = max(m.sum.CPUMax, p.CPU)
 	m.sum.LoadMax = max(m.sum.LoadMax, p.Load)
+	if p.CPUTemp > 0 {
+		m.nc++
+		m.sum.CPUTemp += p.CPUTemp
+		m.sum.CPUTempMax = max(m.sum.CPUTempMax, p.CPUTemp)
+	}
+	if p.GPUTemp > 0 {
+		m.ng++
+		m.sum.GPUTemp += p.GPUTemp
+	}
 	return done, ended
 }
 
 func (m *minute) mean() point {
-	return point{T: m.start, CPU: m.sum.CPU / m.n, CPUMax: m.sum.CPUMax, Load: m.sum.Load / m.n, LoadMax: m.sum.LoadMax,
+	p := point{T: m.start, CPU: m.sum.CPU / m.n, CPUMax: m.sum.CPUMax, Load: m.sum.Load / m.n, LoadMax: m.sum.LoadMax,
 		Mem: m.sum.Mem / m.n, Net: m.sum.Net / m.n, Disk: m.sum.Disk / m.n}
+	// A temperature over the points that had one: none, and the minute has
+	// none (a gap), not a cold one.
+	if m.nc > 0 {
+		p.CPUTemp, p.CPUTempMax = round1(m.sum.CPUTemp/m.nc), round1(m.sum.CPUTempMax)
+	}
+	if m.ng > 0 {
+		p.GPUTemp = round1(m.sum.GPUTemp / m.ng)
+	}
+	return p
 }
 
 // dayColumns spreads a day of minutes over width columns, the oldest on the
