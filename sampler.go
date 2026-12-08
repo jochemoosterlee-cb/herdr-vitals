@@ -100,6 +100,8 @@ func runSampler(ctx context.Context) error {
 		return nil // one is running
 	}
 	defer lock.Close()
+	// The CPU's temperature, for the app's readings (Windows).
+	go keepThermal(ctx)
 	self, _ := os.Executable()
 	started := modTime(self)
 	alerts := loadAlerts()

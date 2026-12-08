@@ -32,7 +32,8 @@ type appRequest struct {
 	Machine string `json:"machine,omitempty"` // the demo's: which made-up machine
 	// What a "now" adds to the reading, for the details: the busiest this
 	// many processes (none are read without it), the sampler's last day,
-	// and the GPUs (nvidia-smi, which takes a while: kept a few seconds).
+	// and the GPUs (nvidia-smi, which takes a while: kept 10 seconds; the
+	// status bar asks too, for the GPU's temperature).
 	Top int  `json:"top,omitempty"`
 	Day bool `json:"day,omitempty"`
 	GPU bool `json:"gpu,omitempty"`
@@ -197,6 +198,12 @@ func readingNow(ctx context.Context, cfg config, req appRequest, now time.Time) 
 		}
 		if req.GPU {
 			sec["gpu"] = gpuLines(ctx, now)
+		}
+		if _, ok := sec["temp"]; !ok {
+			// Windows' thermal zones (the CPU's temperature, near enough).
+			if t := thermalLines(now); t != nil {
+				sec["temp"] = t
+			}
 		}
 		s = parseSample(sec, now)
 	} else {

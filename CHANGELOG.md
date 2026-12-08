@@ -15,6 +15,15 @@
 - **A status bar line:** the Vitals mod as a layout block with
   `{ "bar": true }`: this machine's CPU, memory, network and disks in one
   line; a click opens the window.
+- **Temperatures:** the status bar line says "CPU 66° · GPU 53°" (orange
+  from 80 °C, red from 90; each only where there's one to read), and the
+  details have the CPU's temperature over the last minutes beside memory,
+  the GPU's with its graph. On Windows the CPU's is the hottest ACPI thermal
+  zone (`\Thermal Zone Information(*)\Temperature`, no admin needed): near
+  the CPU, not a core's own. The sampler keeps that query open and reads it
+  every 5 seconds while the app reads; the bar asks nvidia-smi through
+  herdr-vitals' 10-second cache. What doesn't fit the bar whole is left out,
+  network and disks first.
 - **`herdr-vitals app` answers more:** `top` (the busiest processes, read only
   when asked: natively on Linux and Windows), `day`, `gpu`, and `op: "ai"`;
   disks say when they'll be full.

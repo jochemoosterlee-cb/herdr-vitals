@@ -169,8 +169,9 @@ this computer, or any machine the app is connected to.
   back; it's kept.
 - **A line in a status bar:** the same mod as a layout block with props
   `{ "bar": true }` is one line of this machine: CPU and memory as small
-  graphs, network, each disk (and when it fills), and the word when it isn't
-  OK. A click opens the window; with both shown, they share a reading.
+  graphs, the CPU's and GPU's temperatures, the word when it isn't OK,
+  network and each disk (and when it fills), as much as fits. A click opens
+  the window; with both shown, they share a reading.
 
 ![Compact, on the demo's atlas: a calm 30% across its 16 cores, then just memory and every disk together](docs/images/app-compact.png)
 

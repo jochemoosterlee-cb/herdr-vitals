@@ -186,13 +186,21 @@ const machineOf = (address) => (address?.includes("/") ? address.split("/")[0] :
 
 // Each graph's colour, as the popup's: CPU blue, load teal, memory mauve,
 // disks green, network peach (the terminal's yellow; warnings take the
-// theme's own "working"), GPUs green, AI usage mauve.
+// theme's own "working"), GPUs green, AI usage mauve, temperature teal.
 function hues(t) {
-  return { cpu: t.ansi4, load: t.ansi6, mem: t.ansi5, disk: t.ansi2, net: t.ansi3, gpu: t.ansi2, usage: t.ansi5 };
+  return { cpu: t.ansi4, load: t.ansi6, mem: t.ansi5, disk: t.ansi2, net: t.ansi3, gpu: t.ansi2, usage: t.ansi5, temp: t.ansi6 };
 }
 const pctLevel = (v) => (v >= 90 ? "hot" : v >= 80 ? "warn" : "ok");
 const loadLevel = (v) => (v >= 1.5 ? "hot" : v >= 1 ? "warn" : "ok");
 const calm = () => "ok";
+// A temperature's level, °C: as herdr-vitals has it.
+const tempLevel = (c) => (c >= 90 ? "hot" : c >= 80 ? "warn" : "ok");
+const deg = (c) => `${Math.round(c)}°`;
+// The bar holds a temperature this long when a reading comes without it
+// (the window's compact one has no GPUs).
+const TEMP_HOLD_MS = 30000;
+// The bar's small graphs: this many readings.
+const SPARK_N = 8;
 // A reading's colour: its hue while calm, yellow or red when it wants a look.
 const levelHue = (o, hue, l) => (l === "hot" ? o.fix : l === "warn" ? o.work : hue);
 const pct = (v) => `${Math.round(v ?? 0)}%`;
@@ -228,11 +236,15 @@ export default class Vitals extends View {
     this.peaks = [];
     this.cpuHist = []; // this machine's CPU, a reading at a time, for a Mac's bands
     this.gpuHist = []; // the first GPU's, the same: the sampler keeps none
+    this.tempHist = []; // the CPU's temperature, the same
     this.demoMachines = [];
     if (this.bar) {
       // The bar: this machine, always. Nothing to read in a check.
       this.machine = null;
       this.devOrphans = 0;
+      // The last CPU and GPU temperatures: { c, at }.
+      this.cpuT = null;
+      this.gpuT = null;
       if (checking()) return;
       this.readBar(cx);
       cx.timer.every(BAR_EVERY_MS, (cx) => this.readBar(cx));
@@ -392,6 +404,7 @@ export default class Vitals extends View {
     this.peaks = [];
     this.cpuHist = [];
     this.gpuHist = [];
+    this.tempHist = [];
     this.dayPts = null;
     this.err = "";
   }
@@ -569,14 +582,17 @@ export default class Vitals extends View {
     if (this.reading_) return;
     const l = latest.get("");
     if (l && Date.now() - l.at < BAR_EVERY_MS) {
-      this.reading = l.r;
+      this.takeBar(l.r);
       cx.notify();
       return;
     }
     this.reading_ = true;
     cx.spawn(async (cx) => {
       try {
-        this.reading = await readNow({ op: "now" }, null);
+        // With the GPUs, for the GPU's temperature: herdr-vitals asks
+        // nvidia-smi no oftener than every 10 s, and the bar reads only
+        // while the window shows.
+        this.takeBar(await readNow({ op: "now", gpu: true }, null));
         this.err = "";
       } catch (e) {
         this.err = String(e?.message ?? e);
@@ -587,6 +603,17 @@ export default class Vitals extends View {
     });
   }
 
+  // The bar's reading, and its temperatures, held a while when a reading
+  // comes without them.
+  takeBar(r) {
+    this.reading = r;
+    const now = Date.now();
+    if (r.tempC > 0) this.cpuT = { c: r.tempC, at: now };
+    if (r.gpus?.length) this.gpuT = r.gpus[0].Temp > 0 ? { c: r.gpus[0].Temp, at: now } : null;
+    if (this.cpuT && now - this.cpuT.at > TEMP_HOLD_MS) this.cpuT = null;
+    if (this.gpuT && now - this.gpuT.at > TEMP_HOLD_MS) this.gpuT = null;
+  }
+
   // A reading in: the bands' levels, and each band's peak, held a moment
   // then falling.
   take(r) {
@@ -594,6 +621,7 @@ export default class Vitals extends View {
     if (!r.warming) this.cpuHist.push(r.cpu);
     if (this.cpuHist.length > HISTORY_BANDS) this.cpuHist = this.cpuHist.slice(-HISTORY_BANDS);
     if (r.gpus?.length) this.gpuHist = [...this.gpuHist, r.gpus[0].Util].slice(-240);
+    if (r.tempC > 0) this.tempHist = [...this.tempHist, r.tempC].slice(-240);
     if (r.day) {
       this.dayPts = r.day;
       this.dayAt = Date.now();
@@ -802,6 +830,7 @@ export default class Vitals extends View {
     const colW = Math.floor((w - 24) / 2);
     let cpuMore = "";
     if (r.os !== "darwin") cpuMore = `user ${pct(r.user)} · system ${pct(r.system)}${r.os === "linux" ? ` · iowait ${pct(r.iowait)}` : ""}`;
+    if (r.tempC > 0) cpuMore = [cpuMore, `${Math.round(r.tempC)}°C`].filter(Boolean).join(" · ");
     const out = [this.chart(o, { name: "CPU", value: r.warming ? "–" : pct(r.cpu), more: cpuMore, hue: H.cpu, level: pctLevel(r.cpu), w,
       vals: this.series(r, w, (p) => p.c, (p) => Math.max(p.c, p.cx ?? 0)), h: 64, top: 100, label: "100%", levelOf: pctLevel })];
     if (this.day) out.push(this.timeAxis(o));
@@ -818,6 +847,17 @@ export default class Vitals extends View {
     if (r.swapTotal > 0) memMore += ` · swap ${bytesOf(r.swapUsed ?? 0, r.swapTotal)}`;
     left.push(this.chart(o, { name: "MEMORY", value: pct(r.mem), more: memMore, hue: H.mem, level: pctLevel(r.mem), w: colW,
       vals: this.series(r, colW, (p) => p.m), h: 40, top: 100, label: "100%", levelOf: pctLevel }));
+    // The CPU's temperature (on Windows the hottest ACPI thermal zone, the
+    // one the firmware cools by: near the CPU, not a core's own), and the
+    // GPU's beside it. Kept here a reading at a time: the sampler keeps none.
+    if (r.tempC > 0) {
+      const g = r.gpus?.[0];
+      const more = [g?.Temp > 0 ? `GPU ${Math.round(g.Temp)}°C` : "", r.os === "windows" ? "thermal zone" : ""].filter(Boolean).join(" · ");
+      const tl = tempLevel(r.tempC);
+      if (this.day) left.push(this.heading(o, "TEMPERATURE", `CPU ${Math.round(r.tempC)}°C`, more, levelHue(o, H.temp, tl)));
+      else left.push(this.chart(o, { name: "TEMPERATURE", value: `CPU ${Math.round(r.tempC)}°C`, more, hue: H.temp, level: tl, w: colW,
+        vals: this.tempHist, h: 40, top: 100, label: "100°C", levelOf: tempLevel }));
+    }
 
     // Traffic has no ceiling of its own: the graph's top is the most of
     // what it shows, and the rule says what that was.
@@ -835,7 +875,7 @@ export default class Vitals extends View {
     (r.gpus ?? []).forEach((g, i) => {
       const name = r.gpus.length > 1 ? `GPU ${i}` : "GPU";
       const more = `${(g.MemUsed / 1024).toFixed(1)}G of ${(g.MemTotal / 1024).toFixed(0)}G · ${Math.round(g.Temp)}°C`;
-      const ls = [pctLevel(g.Util), g.Temp >= 90 ? "hot" : g.Temp >= 80 ? "warn" : "ok"];
+      const ls = [pctLevel(g.Util), tempLevel(g.Temp)];
       const l = ls.includes("hot") ? "hot" : ls.includes("warn") ? "warn" : "ok";
       // The sampler keeps no GPU history: no day of it.
       if (i === 0 && !this.day) {
@@ -1190,13 +1230,17 @@ export default class Vitals extends View {
 
   // A small graph: the last few readings, a thin column each.
   spark(o, vals, top, hue, levelOf) {
-    const vs = vals.slice(-14);
+    const vs = vals.slice(-SPARK_N);
     return h_flex().flex_none().h(12).items_end().gap(1).children([
-      ...Array.from({ length: 14 - vs.length }, () => div().flex_none().w(2).h(1).bg(tint(o.line, 0.7))),
+      ...Array.from({ length: SPARK_N - vs.length }, () => div().flex_none().w(2).h(1).bg(tint(o.line, 0.7))),
       ...vs.map((v) => div().flex_none().w(2).h(Math.max(1, Math.min(12, Math.round((v / top) * 12)))).bg(levelHue(o, hue, levelOf(v)))),
     ]);
   }
 
+  // The bar's line, in order of what matters: CPU, memory, temperatures,
+  // the word when it isn't OK, then network and disks. It's narrow (500 px,
+  // with the orphans' chip in it too): what doesn't fit whole is left out,
+  // by a guess at each group's width, rather than cut off at the edge.
   renderBar() {
     const t = theme();
     const o = tones(t);
@@ -1206,13 +1250,24 @@ export default class Vitals extends View {
     const lc = levelColor(o, r?.level);
     const label = (s) => div().flex_none().text_size(10.5).font_semibold().text_color(o.dim).child(s);
     const value = (s, color) => div().flex_none().font_family(MONO).text_size(11).text_color(color).child(s);
-    const group = (...kids) => h_flex().flex_none().gap(6).items_center().children(kids);
-    return h_flex().id("vitals-bar").size_full().px(14).gap(14).items_center().overflow_hidden().bg(t.chrome).border_t(1).border_color(t.border)
-      .text_size(11.8).text_color(t.muted).cursor_pointer()
-      .on_click(() => run("mod.open", { name: "vitals" }))
-      .child(icon("pulse", r ? lc : o.dim, 12))
+    const group = (...kids) => h_flex().flex_none().gap(5).items_center().children(kids);
+    // Widths, guessed (a little over, measured at the app's 0.8 zoom, where
+    // a 500 px block is 400 wide): a label's letter, a value's, the spark, the gaps.
+    const lw = (s) => s.length * 6.2;
+    const vw = (s) => s.length * 5.8;
+    const SPARK_W = SPARK_N * 3 - 1;
+    const GAP = 10;
+    let room = (this.size?.width ?? 400) - 20 - 12; // padding, the icon
+    const kids = [];
+    const put = (w, el) => {
+      if (w + GAP > room) return;
+      room -= w + GAP;
+      kids.push(el);
+    };
+    if (this.devOrphans > 0) {
+      const text = `${this.devOrphans} orphaned`;
       // Orphaned dev processes, only when there are: a click opens them.
-      .when(this.devOrphans > 0, (el) => el.child(h_flex().id("vitals-bar-dev").flex_none().h(18).px(6).gap(4).items_center().rounded(4)
+      put(24 + text.length * 5.4, h_flex().id("vitals-bar-dev").flex_none().h(18).px(6).gap(4).items_center().rounded(4)
         .bg(tint(o.work, 0.15)).cursor_pointer().hover((s) => s.bg(tint(o.work, 0.28)))
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => {
@@ -1224,17 +1279,48 @@ export default class Vitals extends View {
           }
         })
         .child(div().w(6).h(6).rounded_full().bg(o.work))
-        .child(div().text_size(10.5).font_semibold().text_color(o.work).child(`${this.devOrphans} orphaned`))))
-      .when(!r, (el) => el.child(div().text_color(this.err ? o.fix : o.dim).truncate().child(this.err ? "Vitals: not answering" : "Vitals…")))
-      .when(Boolean(r), (el) => el
-        .child(group(label("CPU"), this.spark(o, hist.map((p) => p.c), 100, H.cpu, pctLevel),
-          value(r.warming ? "–" : pct(r.cpu), levelHue(o, o.fg, pctLevel(r.cpu)))))
-        .child(group(label("MEM"), this.spark(o, hist.map((p) => p.m), 100, H.mem, pctLevel), value(pct(r.mem), levelHue(o, o.fg, pctLevel(r.mem)))))
-        .child(group(label("NET"), value(`↓${bytes(r.netRx)}`, o.fg), value(`↑${bytes(r.netTx)}`, o.fg)))
-        .children((r.disks ?? []).slice(0, 3).map((d) => group(label(diskName(d.mount)),
+        .child(div().text_size(10.5).font_semibold().text_color(o.work).child(text)));
+    }
+    if (r) {
+      const cpu = r.warming ? "–" : pct(r.cpu);
+      put(lw("CPU") + SPARK_W + vw(cpu) + 10, group(label("CPU"), this.spark(o, hist.map((p) => p.c), 100, H.cpu, pctLevel),
+        value(cpu, levelHue(o, o.fg, pctLevel(r.cpu)))));
+      put(lw("MEM") + SPARK_W + vw(pct(r.mem)) + 10, group(label("MEM"), this.spark(o, hist.map((p) => p.m), 100, H.mem, pctLevel),
+        value(pct(r.mem), levelHue(o, o.fg, pctLevel(r.mem)))));
+      // Temperatures: each only where there's one to read.
+      const temps = [["CPU", this.cpuT], ["GPU", this.gpuT]].filter(([, x]) => x);
+      if (temps.length) {
+        const parts = temps.flatMap(([name, x], i) => [
+          ...(i ? [div().flex_none().text_color(o.dim).child("·")] : []),
+          label(name), value(deg(x.c), levelHue(o, o.fg, tempLevel(x.c)))]);
+        put(temps.reduce((a, [name, x], i) => a + (i ? 15 : 0) + lw(name) + vw(deg(x.c)) + 5, 0), group(...parts));
+      }
+      if (r.level !== "ok") {
+        const why = `${r.level.toUpperCase()} ${r.why}`;
+        put(lw(why), div().flex_none().text_size(10.5).font_semibold().text_color(lc).child(why));
+      }
+      const rx = `↓${bytes(r.netRx)}`;
+      const tx = `↑${bytes(r.netTx)}`;
+      put(lw("NET") + vw(rx) + vw(tx) + 10, group(label("NET"), value(rx, o.fg), value(tx, o.fg)));
+      for (const d of (r.disks ?? []).slice(0, 3)) {
+        const name = diskName(d.mount);
+        put(lw(name) + vw(pct(d.pct)) + 5 + (d.full ? vw(`full ${d.full}`) + 5 : 0), group(label(name),
           value(pct(d.pct), levelHue(o, o.fg, d.level)),
-          ...(d.full ? [value(`full ${d.full}`, levelColor(o, d.fullLevel))] : []))))
-        .when(r.level !== "ok", (el) => el.child(div().flex_none().text_size(10.5).font_semibold().text_color(lc).child(`${r.level.toUpperCase()} ${r.why}`))));
+          ...(d.full ? [value(`full ${d.full}`, levelColor(o, d.fullLevel))] : [])));
+      }
+    }
+    return h_flex().id("vitals-bar").size_full().px(10).gap(GAP).items_center().overflow_hidden().bg(t.chrome).border_t(1).border_color(t.border)
+      .text_size(11.8).text_color(t.muted).cursor_pointer()
+      .on_size_change((size, cx) => {
+        if (this.size?.width !== size.width) {
+          this.size = size;
+          cx.notify();
+        }
+      })
+      .on_click(() => run("mod.open", { name: "vitals" }))
+      .child(icon("pulse", r ? lc : o.dim, 12))
+      .when(!r, (el) => el.child(div().text_color(this.err ? o.fix : o.dim).truncate().child(this.err ? "Vitals: not answering" : "Vitals…")))
+      .children(kids);
   }
 
   render() {

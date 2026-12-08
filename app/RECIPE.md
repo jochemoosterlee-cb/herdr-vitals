@@ -35,7 +35,8 @@ something else. This window (⌘⌥V) keeps one eye on it for you:
   WMI), every 5 seconds while shown.
 - **Compact or the details,** a click in the title bar.
 - **A status bar line:** as a layout block with props `{ "bar": true }`,
-  one line of this machine; a click opens the window. With orphaned dev
+  one line of this machine (CPU, memory, "CPU 66° · GPU 53°", then network
+  and disks as they fit); a click opens the window. With orphaned dev
   processes it says how many ("2 orphaned"), and a click there opens them.
 - **Light:** a reading every 2 seconds while it's open, nothing when it's
   closed.
