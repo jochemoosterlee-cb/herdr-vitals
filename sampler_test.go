@@ -209,3 +209,19 @@ func TestTemperatureLevels(t *testing.T) {
 		}
 	}
 }
+
+// 94 °C on a laptop's turbo is nothing to say; 96 is a look, 101 hot.
+func TestTemperatureInHealth(t *testing.T) {
+	for c, want := range map[float64]level{94: levelOK, 96: levelWarn, 101: levelHot} {
+		s := &sample{TempC: c, MemTotal: 100, MemAvail: 80}
+		var h history
+		l, why := health(s, derive(nil, s), &h, nil)
+		if l != want || (want != levelOK && why != "temperature") {
+			t.Errorf("%v°C: %v %q, want %v", c, l, why, want)
+		}
+		s = &sample{GPUs: []gpu{{Temp: c}}, MemTotal: 100, MemAvail: 80}
+		if l, _ := health(s, derive(nil, s), &h, nil); l != want {
+			t.Errorf("GPU %v°C: %v, want %v", c, l, want)
+		}
+	}
+}
